@@ -12,3 +12,15 @@ pycountry>=24.6.1
 customtkinter
 gunicorn
 python-telegram-bot>=20.0
+python-telegram-bot==21.6
+selenium==4.25.0
+httpx
+aiohttp>=3.9.0
+requests>=2.31.0
+Pillow>=10.0.0
+Flask>=3.0.0
+flask-cors>=6.0.0
+fastapi==0.121.0
+uvicorn[standard]==0.38.0
+packaging==25.0
+pycountry>=24.6.1
