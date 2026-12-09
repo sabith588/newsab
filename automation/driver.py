@@ -4,6 +4,31 @@ from selenium.webdriver.chrome.service import Service
 import os
 import platform
 
+CHROME_CANDIDATES = [
+    os.environ.get("CHROME_BIN") or "",
+    "/usr/local/bin/google-chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/opt/chrome/chrome-linux64/chrome",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/chromium",
+]
+
+DRIVER_CANDIDATES = [
+    os.environ.get("CHROMEDRIVER_PATH") or "",
+    "/usr/local/bin/chromedriver",
+    "/opt/chromedriver/chromedriver-linux64/chromedriver",
+    "/usr/bin/chromedriver",
+    "/usr/lib/chromium/chromedriver",
+]
+
+
+def _first_existing(candidates):
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return None
+
 
 def create_driver(headless=False):
 
@@ -57,9 +82,7 @@ def create_driver(headless=False):
     }
     options.add_experimental_option("prefs", prefs)
 
-    system = platform.system().lower()
-
-    if system == "linux":
+    if platform.system().lower() == "linux":
         user_agent = (
             "Mozilla/5.0 (X11; Linux x86_64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -77,34 +100,25 @@ def create_driver(headless=False):
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.add_experimental_option("useAutomationExtension", False)
 
-    chrome_paths = [
-        os.environ.get("CHROME_BIN") or "",
-        "/usr/local/bin/google-chrome",
-        "/usr/bin/google-chrome",
-        "/usr/bin/google-chrome-stable",
-        "/usr/bin/chromium-browser",
-        "/usr/bin/chromium",
-    ]
+    chrome_bin = _first_existing(CHROME_CANDIDATES)
+    driver_bin = _first_existing(DRIVER_CANDIDATES)
 
-    for chrome_path in chrome_paths:
-        if chrome_path and os.path.exists(chrome_path):
-            options.binary_location = chrome_path
-            print(f"[driver] chrome={chrome_path}")
-            break
+    print(f"[driver] chrome={chrome_bin}")
+    print(f"[driver] chromedriver={driver_bin}")
 
-    drv = os.environ.get("CHROMEDRIVER_PATH") or "/usr/local/bin/chromedriver"
-    drv = drv if os.path.exists(drv) else None
-    print(f"[driver] chromedriver={drv}")
+    if chrome_bin:
+        options.binary_location = chrome_bin
 
-    try:
-        driver = webdriver.Chrome(
-            service=Service(executable_path=drv) if drv else Service(),
-            options=options,
+    if not driver_bin:
+        raise RuntimeError(
+            "chromedriver not found. Looked in: " + ", ".join(p for p in DRIVER_CANDIDATES if p)
         )
-        print("[driver] started")
-    except Exception as e:
-        print(f"[driver] start failed: {e}")
-        raise
+
+    driver = webdriver.Chrome(
+        service=Service(executable_path=driver_bin),
+        options=options,
+    )
+    print("[driver] started")
 
     driver.set_page_load_timeout(45)
     driver.set_script_timeout(30)
