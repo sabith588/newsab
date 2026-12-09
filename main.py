@@ -1,10 +1,11 @@
 """
-FlashRTX PassChanger — v5 (Render-ready)
+FlashRTX PassChanger — v6 (Render-ready)
 - No OTP. Redeem = instant authorization, valid until expiry, auto-revoked after.
 - Dev/Owner credits: @Sabitheeyyy
 - HTML rendering, per-stage timeouts, job watchdog, /cancel, Selenium shim, PORT keepalive.
 - Baked Chrome + chromedriver, offline Selenium Manager, per-job single-thread executor,
   /drivercheck probe, persistent DATA_DIR, preflight binary checks.
+- Cookie import: change a password from an exported session jar (text or .txt upload).
 """
 
 import os
@@ -162,6 +163,7 @@ from automation.acsr import submit_acsr_form
 from automation.acsr_continue import continue_acsr_flow
 from automation.reset_password import perform_password_reset
 from automation.captcha import download_captcha
+from automation.cookies import change_password_with_cookies
 
 # ---------------------------------------------------------------- constants
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -930,6 +932,7 @@ def main_keyboard(uid) -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton("🚀 Change password", callback_data="usr:process"),
          InlineKeyboardButton("📊 My stats", callback_data="usr:stats")],
+        [InlineKeyboardButton("🍪 Cookies → pass change", callback_data="usr:cookie")],
         [InlineKeyboardButton("🎮 Xbox check", callback_data="usr:xbox"),
          InlineKeyboardButton("📖 Help", callback_data="usr:help")],
         [InlineKeyboardButton("🎟️ Redeem code", callback_data="usr:redeem"),
@@ -956,7 +959,8 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         + "\n<b>Get started:</b>\n"
         "1. <code>/redeemcode &lt;code&gt;</code> — access unlocks instantly, no OTP\n"
         "2. <code>/process email:pass</code> — run a recovery\n"
-        "3. <code>/xbox email:pass</code> — profile lookup"
+        "3. <code>/cookie</code> — change a password from cookies\n"
+        "4. <code>/xbox email:pass</code> — profile lookup"
     )
     await update.effective_message.reply_text(text, parse_mode="HTML", reply_markup=main_keyboard(uid))
 
@@ -967,6 +971,7 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "<b>Users</b>\n"
         "<code>/redeemcode &lt;code&gt;</code> — activate access\n"
         "<code>/process email:pass [newpass]</code> — recover\n"
+        "<code>/cookie</code> — change a password from cookies\n"
         "<code>/xbox email:pass</code> — Xbox profile check\n"
         "<code>/cancel</code> — abort running job\n"
         "<code>/status</code> — current job\n"
