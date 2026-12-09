@@ -1,8 +1,14 @@
 .git
+.github
+legacy
 __pycache__
 *.pyc
 *.pyo
 *.log
 venv
 .venv
-node_modules
+.env
+*.md
+ALL_PY_FILES.txt
+entrypoint_picker.py
+export_py_files.py
