@@ -26,14 +26,16 @@ RUN set -eux; \
     echo "chrome-for-testing ${VER}"; \
     curl -fsSL -o /tmp/chrome.zip "https://storage.googleapis.com/chrome-for-testing-public/${VER}/linux64/chrome-linux64.zip"; \
     curl -fsSL -o /tmp/cd.zip "https://storage.googleapis.com/chrome-for-testing-public/${VER}/linux64/chromedriver-linux64.zip"; \
-    mkdir -p /opt/chrome; \
+    mkdir -p /opt/chrome /opt/chromedriver; \
     unzip -q /tmp/chrome.zip -d /opt/chrome; \
-    unzip -q /tmp/cd.zip -d /tmp/cd; \
+    unzip -q /tmp/cd.zip -d /opt/chromedriver; \
     ln -sf /opt/chrome/chrome-linux64/chrome /usr/local/bin/google-chrome; \
-    ln -sf /tmp/cd/chromedriver-linux64/chromedriver /usr/local/bin/chromedriver; \
-    chmod 0755 /opt/chrome/chrome-linux64/chrome /tmp/cd/chromedriver-linux64/chromedriver; \
+    install -m 0755 /opt/chromedriver/chromedriver-linux64/chromedriver /usr/local/bin/chromedriver; \
     rm -f /tmp/chrome.zip /tmp/cd.zip; \
-    google-chrome --version; chromedriver --version
+    google-chrome --version; \
+    chromedriver --version; \
+    test -x /opt/chrome/chrome-linux64/chrome; \
+    test -x /usr/local/bin/chromedriver
 
 RUN useradd -m -u 10001 app \
     && mkdir -p /app /var/data \
