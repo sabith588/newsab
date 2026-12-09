@@ -52,6 +52,7 @@ CHROME_BIN = _first_existing(
 CHROMEDRIVER_PATH = _first_existing(
     os.environ.get("CHROMEDRIVER_PATH"),
     "/usr/local/bin/chromedriver",
+    "/opt/chromedriver/chromedriver-linux64/chromedriver",
     "/usr/bin/chromedriver",
     "/usr/lib/chromium/chromedriver",
 )
