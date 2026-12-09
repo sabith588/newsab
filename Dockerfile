@@ -1,58 +1,49 @@
-FROM python:3.11-slim
+FROM python:3.11-slim-bookworm
 
-ENV PYTHONUNBUFFERED=1
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive \
+    CHROME_BIN=/usr/local/bin/google-chrome \
+    CHROMEDRIVER_PATH=/usr/local/bin/chromedriver \
+    SE_OFFLINE=true \
+    SE_AVOID_STATS=true \
+    SE_CACHE_PATH=/tmp/selenium \
+    DATA_DIR=/var/data
 
-# Install Chrome dependencies
-RUN apt-get update && apt-get install -y \
-    wget \
-    curl \
-    unzip \
-    gnupg \
-    ca-certificates \
-    fonts-liberation \
-    libasound2 \
-    libatk-bridge2.0-0 \
-    libatk1.0-0 \
-    libc6 \
-    libcairo2 \
-    libcups2 \
-    libdbus-1-3 \
-    libexpat1 \
-    libfontconfig1 \
-    libgbm1 \
-    libgcc1 \
-    libglib2.0-0 \
-    libgtk-3-0 \
-    libnspr4 \
-    libnss3 \
-    libpango-1.0-0 \
-    libu2f-udev \
-    libvulkan1 \
-    libx11-6 \
-    libx11-xcb1 \
-    libxcb1 \
-    libxcomposite1 \
-    libxdamage1 \
-    libxext6 \
-    libxfixes3 \
-    libxkbcommon0 \
-    libxrandr2 \
-    xdg-utils \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl unzip procps tzdata \
+      libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+      libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
+      libgbm1 libasound2 libpango-1.0-0 libcairo2 libx11-6 libxcb1 \
+      libxext6 libxi6 libxtst6 libglib2.0-0 libvulkan1 \
+      fonts-liberation fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Google Chrome
-RUN wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | gpg --dearmor > /usr/share/keyrings/google.gpg && \
-    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google.gpg] http://dl.google.com/linux/chrome/deb/ stable main" > /etc/apt/sources.list.d/google.list && \
-    apt-get update && \
-    apt-get install -y google-chrome-stable
+RUN set -eux; \
+    VER="$(curl -fsSL https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json \
+           | python -c "import sys,json;print(json.load(sys.stdin)['channels']['Stable']['version'])")"; \
+    echo "chrome-for-testing ${VER}"; \
+    curl -fsSL -o /tmp/chrome.zip "https://storage.googleapis.com/chrome-for-testing-public/${VER}/linux64/chrome-linux64.zip"; \
+    curl -fsSL -o /tmp/cd.zip "https://storage.googleapis.com/chrome-for-testing-public/${VER}/linux64/chromedriver-linux64.zip"; \
+    mkdir -p /opt/chrome; \
+    unzip -q /tmp/chrome.zip -d /opt/chrome; \
+    unzip -q /tmp/cd.zip -d /tmp/cd; \
+    ln -sf /opt/chrome/chrome-linux64/chrome /usr/local/bin/google-chrome; \
+    ln -sf /tmp/cd/chromedriver-linux64/chromedriver /usr/local/bin/chromedriver; \
+    chmod 0755 /opt/chrome/chrome-linux64/chrome /tmp/cd/chromedriver-linux64/chromedriver; \
+    rm -f /tmp/chrome.zip /tmp/cd.zip; \
+    google-chrome --version; chromedriver --version
+
+RUN useradd -m -u 10001 app \
+    && mkdir -p /app /var/data \
+    && chown -R app:app /app /var/data
 
 WORKDIR /app
-
 COPY requirements.txt .
-
-RUN pip install --upgrade pip
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY --chown=app:app . .
+USER app
 
-CMD ["python", "main.py"]
+CMD ["python", "-u", "main.py"]
