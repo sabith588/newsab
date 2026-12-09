@@ -1,0 +1,25 @@
+services:
+  - type: worker
+    name: newsab
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: standard
+    autoDeploy: true
+    numReplicas: 1
+    envVars:
+      - key: TELEGRAM_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: DATA_DIR
+        value: /var/data
+      - key: CHROME_BIN
+        value: /usr/local/bin/google-chrome
+      - key: CHROMEDRIVER_PATH
+        value: /usr/local/bin/chromedriver
+      - key: SE_OFFLINE
+        value: "true"
+    disk:
+      name: newsab-data
+      mountPath: /var/data
+      sizeGB: 1
