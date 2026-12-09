@@ -17,6 +17,7 @@ import time
 import traceback
 import threading
 import subprocess
+import shutil
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
