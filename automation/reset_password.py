@@ -19,7 +19,13 @@ def perform_password_reset(resetlink, email, new_password):
     driver = create_driver()
     wait = WebDriverWait(driver, 25)
     try:
-        driver.get(resetlink)
+        try:
+            driver.get(resetlink)
+        except Exception:
+            try:
+                driver.execute_script("window.stop()")
+            except Exception:
+                pass
         print("🔗 Opened reset link.")
 
 
