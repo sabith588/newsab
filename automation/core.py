@@ -2,12 +2,13 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import TimeoutException, WebDriverException
 import time
 import pycountry
 from automation.driver import create_driver
 
 all_countries = {country.name for country in pycountry.countries}
+
 
 def clean_text(text):
     """Remove non-BMP characters that ChromeDriver doesn't support."""
@@ -15,13 +16,28 @@ def clean_text(text):
         return ""
     return ''.join(c for c in str(text) if ord(c) <= 0xFFFF)
 
+
+def goto(driver, url, timeout=45):
+    started = time.time()
+    try:
+        driver.get(url)
+    except TimeoutException:
+        print(f"[nav] {timeout}s exceeded on {url} — stopping load, continuing")
+        try:
+            driver.execute_script("window.stop()")
+        except WebDriverException:
+            pass
+    finally:
+        print(f"[nav] {url} {time.time() - started:.1f}s")
+
+
 def scrape_account_info(email: str, password: str) -> dict:
     driver = create_driver()
     wait = WebDriverWait(driver, 20)
 
     try:
 
-        driver.get("https://login.live.com")
+        goto(driver, "https://login.live.com", 60)
         email_input = wait.until(EC.presence_of_element_located((By.ID, "usernameEntry")))
         email_input.send_keys(clean_text(email))
         email_input.send_keys(Keys.RETURN)
@@ -106,7 +122,7 @@ def scrape_account_info(email: str, password: str) -> dict:
                 print("❌ Password input still present — likely incorrect password.")
                 return {"email": email, "error": "Incorrect password"}
 
-        except:
+        except Exception:
             print("✅ Login successful. No password error detected.")
 
 
@@ -114,7 +130,7 @@ def scrape_account_info(email: str, password: str) -> dict:
             if "Too Many Requests" in driver.page_source:
                 print("⚠️ 'Too Many Requests' detected — retrying shortly...")
                 retries = 0
-                max_retries = 20
+                max_retries = 6
                 while "Too Many Requests" in driver.page_source and retries < max_retries:
                     time.sleep(1)
                     driver.refresh()
@@ -122,7 +138,7 @@ def scrape_account_info(email: str, password: str) -> dict:
                 if "Too Many Requests" in driver.page_source:
                     print("🚫 Still blocked after multiple retries. Skipping account.")
                     return {"email": email, "error": "Too Many Requests even after retry"}
-        except:
+        except Exception:
             print("✅ No rate limit detected. Proceeding normally.")
 
 
@@ -133,20 +149,25 @@ def scrape_account_info(email: str, password: str) -> dict:
             print("🔒 Security info change screen found. Clicking 'Next'...")
             security_next_btn.click()
             time.sleep(2)
-        except:
+        except Exception:
             print("✅ No security prompt detected. Continuing...")
 
 
         try:
-            stay_signed_in_yes = WebDriverWait(driver, 5).until(
+            WebDriverWait(driver, 8).until(
                 EC.element_to_be_clickable((By.CSS_SELECTOR, 'button[data-testid="primaryButton"]'))
-            )
-            print("🔄 'Stay signed in?' prompt detected. Confirming...")
-            stay_signed_in_yes.click()
+            ).click()
+            print("[login] stay-signed-in confirmed")
             time.sleep(2)
-        except:
-            print("❌ Password input still present — likely incorrect password.")
-            return {"email": email, "error": "Incorrect password"}
+        except TimeoutException:
+            print("[login] no stay-signed-in prompt, continuing")
+
+        try:
+            if driver.find_element(By.ID, "passwordEntry").is_displayed():
+                print("❌ Password still present after sign-in — incorrect password.")
+                return {"email": email, "error": "Incorrect password"}
+        except Exception:
+            pass
 
 
         try:
@@ -156,14 +177,13 @@ def scrape_account_info(email: str, password: str) -> dict:
             print("🛡️ Security modal detected. Closing it...")
             close_button.click()
             time.sleep(1)
-        except:
+        except Exception:
             print("✅ No security modal found. Navigating to profile...")
 
 
         print("🌐 Opening Microsoft profile page...")
-        driver.get("https://account.microsoft.com/profile")
+        goto(driver, "https://account.microsoft.com/profile", 45)
         time.sleep(2)
-        driver.get("https://account.microsoft.com/profile")
         try:
             wait.until(EC.presence_of_element_located((By.ID, "profile.profile-page.personal-section.full-name")))
             time.sleep(0.5)
@@ -187,28 +207,28 @@ def scrape_account_info(email: str, password: str) -> dict:
                 elif text in all_countries:
                     region = text
                     print(f"🔹 Captured region: {region}")
-        except:
+        except Exception:
             print("❌ Could not get account info")
             return {"email": email, "error": "Couldn't get account info, Make sure account is not blocked"}
 
 
-        driver.get("https://secure.skype.com/portal/profile")
+        goto(driver, "https://secure.skype.com/portal/profile", 45)
         print("✅ Loaded Skype profile")
         time.sleep(3)
 
         try:
             skype_id = driver.find_element(By.CLASS_NAME, "username").text.strip()
             print(f"🔹Skype ID: {skype_id}")
-        except:
+        except Exception:
             skype_id = "live:"
 
         try:
             skype_email = driver.find_element(By.ID, "email1").get_attribute("value").strip()
             print(f"🔹Skype email: {skype_email}")
-        except:
+        except Exception:
             skype_email = email  # fallback
 
-        driver.get("https://www.xbox.com/en-IN/play/user")
+        goto(driver, "https://www.xbox.com/en-IN/play/user", 45)
         time.sleep(5)
 
         gamertag = "Not found"
@@ -219,7 +239,7 @@ def scrape_account_info(email: str, password: str) -> dict:
                 sign_in_btn.click()
                 print(f"🔹Clicked sign_in_btn")
                 time.sleep(7)
-            except:
+            except Exception:
                 pass
 
             try:
@@ -230,7 +250,7 @@ def scrape_account_info(email: str, password: str) -> dict:
                 print(f"🔹Clicked account_btn")
                 WebDriverWait(driver, 15).until(EC.url_contains("/play/user/"))
 
-            except:
+            except Exception:
                 pass
 
             url = driver.current_url
@@ -238,7 +258,7 @@ def scrape_account_info(email: str, password: str) -> dict:
                 gamertag = url.split("/play/user/")[-1]
                 gamertag = gamertag.replace("%20", " ").replace("%25", "%")
                 print(f"🔹gamertag: {gamertag}")
-        except:
+        except Exception:
             gamertag = "Error"
 
         return {
@@ -252,7 +272,8 @@ def scrape_account_info(email: str, password: str) -> dict:
             "gamertag": gamertag
         }
 
-    except:
-        return {"error": "Could Not Login!"}
+    except Exception as exc:
+        print(f"[core] scrape failed: {exc}")
+        return {"error": f"Could Not Login! ({exc.__class__.__name__})"}
     finally:
         driver.quit()
