@@ -1,8 +1,10 @@
 """
-FlashRTX PassChanger — v4 (Render-ready)
+FlashRTX PassChanger — v5 (Render-ready)
 - No OTP. Redeem = instant authorization, valid until expiry, auto-revoked after.
 - Dev/Owner credits: @Sabitheeyyy
 - HTML rendering, per-stage timeouts, job watchdog, /cancel, Selenium shim, PORT keepalive.
+- Baked Chrome + chromedriver, offline Selenium Manager, per-job single-thread executor,
+  /drivercheck probe, persistent DATA_DIR, preflight binary checks.
 """
 
 import os
@@ -14,7 +16,9 @@ import string
 import time
 import traceback
 import threading
+import subprocess
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import aiohttp
 
@@ -26,68 +30,126 @@ from telegram.ext import (
 )
 from telegram.request import HTTPXRequest
 
+from selenium.common.exceptions import NoSuchDriverException, WebDriverException
+
 # ---------------------------------------------------------------- selenium shim
 # Must run BEFORE the automation modules are imported.
-CHROME_BIN = os.environ.get("CHROME_BIN", "/usr/local/bin/google-chrome")
-CHROMEDRIVER_PATH = os.environ.get("CHROMEDRIVER_PATH", "/usr/local/bin/chromedriver")
+def _first_existing(*candidates) -> str:
+    for cand in candidates:
+        if cand and os.path.exists(cand):
+            return cand
+    return next(c for c in candidates if c)
+
+
+CHROME_BIN = _first_existing(
+    os.environ.get("CHROME_BIN"),
+    "/usr/local/bin/google-chrome",
+    "/usr/bin/google-chrome",
+    "/opt/google/chrome/chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+)
+CHROMEDRIVER_PATH = _first_existing(
+    os.environ.get("CHROMEDRIVER_PATH"),
+    "/usr/local/bin/chromedriver",
+    "/usr/bin/chromedriver",
+    "/usr/lib/chromium/chromedriver",
+)
 
 CHROME_FLAGS = (
     "--headless=new",
     "--no-sandbox",
+    "--disable-setuid-sandbox",
     "--disable-dev-shm-usage",
     "--disable-gpu",
     "--disable-software-rasterizer",
+    "--disable-accelerated-2d-canvas",
     "--window-size=1366,900",
     "--disable-blink-features=AutomationControlled",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints",
+    "--password-store=basic",
+    "--no-first-run",
+    "--no-default-browser-check",
 )
 
 
 def _install_selenium_shim():
+    # Never let Selenium Manager attempt a network download.
+    os.environ.setdefault("SE_OFFLINE", "true")
+    os.environ.setdefault("SE_AVOID_STATS", "true")
+    os.environ.setdefault("SE_CACHE_PATH", "/tmp/selenium")
+
+    have_chrome = os.path.exists(CHROME_BIN)
+    have_driver = os.path.exists(CHROMEDRIVER_PATH)
+    if have_chrome and have_driver:
+        print(f"[shim] chrome={CHROME_BIN} driver={CHROMEDRIVER_PATH}")
+    else:
+        print(
+            f"[shim][warn] chrome={CHROME_BIN} (exists={have_chrome}) "
+            f"driver={CHROMEDRIVER_PATH} (exists={have_driver}) — build with the Dockerfile"
+        )
+
     try:
         import selenium.webdriver as sw
         from selenium.webdriver.chrome.options import Options as ChromeOptions
         from selenium.webdriver.chrome.service import Service as ChromeService
-    except ImportError:
+    except ImportError as exc:
+        print(f"[shim][warn] selenium not importable: {exc}")
         return
+
+    def _apply(opts):
+        existing = " ".join(opts.arguments or [])
+        for flag in CHROME_FLAGS:
+            if flag not in existing:
+                opts.add_argument(flag)
+        if opts.page_load_strategy in (None, "normal"):
+            opts.page_load_strategy = os.environ.get("CHROME_LOAD_STRATEGY", "eager")
+        if have_chrome:
+            opts.binary_location = CHROME_BIN
+
+    def _service():
+        if have_driver:
+            return ChromeService(executable_path=CHROMEDRIVER_PATH)
+        return ChromeService()
 
     real_chrome = sw.Chrome
 
     def shimmed_chrome(*args, **kwargs):
         kwargs.pop("executable_path", None)
         opts = kwargs.get("options") or ChromeOptions()
-        existing = " ".join(opts.arguments or [])
-        for flag in CHROME_FLAGS:
-            if flag not in existing:
-                opts.add_argument(flag)
-        if os.path.exists(CHROME_BIN):
-            opts.binary_location = CHROME_BIN
+        _apply(opts)
+        opts.add_experimental_option("excludeSwitches", ["enable-automation", "enable-logging"])
+        opts.add_experimental_option("useAutomationExtension", False)
         kwargs["options"] = opts
-        if not kwargs.get("service"):
-            kwargs["service"] = ChromeService(
-                CHROMEDRIVER_PATH if os.path.exists(CHROMEDRIVER_PATH) else None
-            )
+        kwargs.setdefault("service", _service())
         return real_chrome(*args, **kwargs)
 
     sw.Chrome = shimmed_chrome
 
     try:
         import undetected_chromedriver as uc
-        real_uc = uc.Chrome
-
-        def shimmed_uc(*args, **kwargs):
-            kwargs.setdefault("headless", True)
-            kwargs.setdefault("use_subprocess", True)
-            if os.path.exists(CHROME_BIN):
-                kwargs.setdefault("browser_executable_path", CHROME_BIN)
-            if os.path.exists(CHROMEDRIVER_PATH):
-                kwargs.setdefault("driver_executable_path", CHROMEDRIVER_PATH)
-            return real_uc(*args, **kwargs)
-
-        uc.Chrome = shimmed_uc
+        from undetected_chromedriver import ChromeOptions as UCOptions
     except ImportError:
-        pass
+        return
 
-    print(f"[shim] chrome={CHROME_BIN} driver={CHROMEDRIVER_PATH}")
+    real_uc = uc.Chrome
+
+    def shimmed_uc(*args, **kwargs):
+        kwargs.setdefault("headless", True)
+        kwargs.setdefault("use_subprocess", True)
+        if have_chrome:
+            kwargs.setdefault("browser_executable_path", CHROME_BIN)
+        if have_driver:
+            kwargs.setdefault("driver_executable_path", CHROMEDRIVER_PATH)
+        opts = kwargs.get("options") or UCOptions()
+        _apply(opts)
+        kwargs["options"] = opts
+        return real_uc(*args, **kwargs)
+
+    uc.Chrome = shimmed_uc
 
 
 _install_selenium_shim()
@@ -101,7 +163,7 @@ from automation.captcha import download_captcha
 
 # ---------------------------------------------------------------- constants
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(BASE_DIR, "data")
+DATA_DIR = os.environ.get("DATA_DIR") or os.path.join(BASE_DIR, "data")
 os.makedirs(DATA_DIR, exist_ok=True)
 
 DEV_OWNER = "@Sabitheeyyy"
@@ -125,8 +187,8 @@ CONFIG_DEFAULTS = {
     "credit_cost": 1,
     "expiry_warning_hours": 24,
     "max_captcha_attempts": 3,
-    "step_timeout": 180,
-    "job_timeout": 900,
+    "step_timeout": 300,
+    "job_timeout": 1800,
 }
 
 # ---------------------------------------------------------------- helpers
@@ -256,18 +318,33 @@ class Store:
             self._save(BANS_FILE, self.bans)
 
     def _migrate_files(self):
-        legacy_cfg = os.path.join(BASE_DIR, "config.json")
-        if os.path.exists(legacy_cfg) and not os.path.exists(CONFIG_FILE):
-            try:
-                os.replace(legacy_cfg, CONFIG_FILE)
-            except OSError:
-                pass
+        legacy_dir = os.path.join(BASE_DIR, "data")
+        if os.path.abspath(legacy_dir) != os.path.abspath(DATA_DIR) and os.path.isdir(legacy_dir):
+            for name in os.listdir(legacy_dir):
+                src = os.path.join(legacy_dir, name)
+                dst = os.path.join(DATA_DIR, name)
+                if os.path.isfile(src) and not os.path.exists(dst):
+                    try:
+                        shutil.copy2(src, dst)
+                    except OSError:
+                        pass
+
         legacy_users = os.path.join(BASE_DIR, "authorized_users.json")
-        if os.path.exists(legacy_users) and not os.path.exists(USERS_FILE):
+        legacy_users_dst = os.path.join(DATA_DIR, "authorized_users.legacy.json")
+        if os.path.exists(legacy_users) and not os.path.exists(USERS_FILE) and not os.path.exists(legacy_users_dst):
             try:
-                os.replace(legacy_users, os.path.join(DATA_DIR, "authorized_users.legacy.json"))
+                shutil.copy2(legacy_users, legacy_users_dst)
             except OSError:
                 pass
+
+        for name in ("config.json", "bot_stats.json", "redeem_codes.json", "bans.json", "audit_log.json"):
+            src = os.path.join(BASE_DIR, name)
+            dst = os.path.join(DATA_DIR, name)
+            if os.path.exists(src) and not os.path.exists(dst):
+                try:
+                    shutil.copy2(src, dst)
+                except OSError:
+                    pass
 
     def _migrate(self):
         legacy_admin = self.config.pop("admin_id", None)
@@ -526,14 +603,55 @@ async def gate(update, *, need_admin=False, need_auth=False, need_credits=False)
 
 
 # ---------------------------------------------------------------- step runner
-async def run_step(fn, *args, label="step"):
-    timeout = float(store.config.get("step_timeout", 180))
+_JOB_EXECUTORS: dict[int, ThreadPoolExecutor] = {}
+
+
+def _executor_for(uid) -> ThreadPoolExecutor:
+    ex = _JOB_EXECUTORS.get(uid)
+    if ex is None:
+        ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"job-{uid}")
+        _JOB_EXECUTORS[uid] = ex
+    return ex
+
+
+def _drop_executor(uid):
+    ex = _JOB_EXECUTORS.pop(uid, None)
+    if ex:
+        ex.shutdown(wait=False)
+
+
+async def run_step(uid, fn, *args, label="step"):
+    timeout = float(store.config.get("step_timeout", 300))
     loop = asyncio.get_running_loop()
     started = now()
     try:
-        return await asyncio.wait_for(loop.run_in_executor(None, fn, *args), timeout)
+        return await asyncio.wait_for(
+            loop.run_in_executor(_executor_for(uid), fn, *args), timeout
+        )
     finally:
         print(f"[step] {label} took {now() - started:.1f}s")
+
+
+def friendly_error(exc) -> str:
+    msg = str(exc)
+    low = msg.lower()
+    if isinstance(exc, NoSuchDriverException) or "unable to obtain driver" in low:
+        return (
+            "❌ <b>Browser driver unavailable</b>\n\n"
+            f"CHROME_BIN={c(CHROME_BIN)} (exists={os.path.exists(CHROME_BIN)})\n"
+            f"CHROMEDRIVER_PATH={c(CHROMEDRIVER_PATH)} (exists={os.path.exists(CHROMEDRIVER_PATH)})\n\n"
+            "Build the image with the bundled Dockerfile — the driver must be baked in, "
+            "not downloaded at runtime."
+        )
+    if "cannot connect to chrome" in low or "chrome not reachable" in low or "failed to start" in low:
+        return (
+            "❌ <b>Browser crashed on launch</b>\n\n"
+            "Missing shared library or exhausted /dev/shm. Retry once; "
+            "if it repeats, run <code>/drivercheck</code> and check the logs."
+        )
+    if isinstance(exc, WebDriverException):
+        return f"❌ <b>Browser error</b>\n\n{h(msg.splitlines()[0][:300])}"
+    return f"❌ <b>Unexpected error</b>\n\n{h(msg[:300])}"
 
 
 # ---------------------------------------------------------------- webhook
@@ -568,6 +686,7 @@ def _save_captcha(image, uid) -> str:
 
 async def _cleanup(uid):
     session = store.sessions.pop(uid, None)
+    _drop_executor(uid)
     if not session:
         return
     driver = session.get("driver")
@@ -609,11 +728,12 @@ async def process_account_full(email, password, uid, chat_id, newpass, app):
         parse_mode="HTML",
     )
     try:
-        info = await run_step(scrape_account_info, email, password, label="login")
+        info = await run_step(uid, scrape_account_info, email, password, label="login")
     except asyncio.TimeoutError:
         await _fail(uid, chat_id, app,
                     f"⏱ <b>Login timed out</b>\n\n{c(email)} did not respond within "
-                    f"{store.config.get('step_timeout', 180)}s. Check the credentials and retry.")
+                    f"{store.config.get('step_timeout', 300)}s. Check the logs for the slow stage "
+                    "and retry.")
         return
 
     if not info or info.get("error"):
@@ -622,7 +742,7 @@ async def process_account_full(email, password, uid, chat_id, newpass, app):
         return
 
     try:
-        captcha, driver, token, temp_email = await run_step(submit_acsr_form, info, label="acsr")
+        captcha, driver, token, temp_email = await run_step(uid, submit_acsr_form, info, label="acsr")
     except asyncio.TimeoutError:
         await _fail(uid, chat_id, app,
                     f"⏱ <b>Recovery form timed out</b>\n\nACSR did not respond for {c(email)}.")
@@ -684,7 +804,7 @@ async def continue_after_captcha(uid, text, app):
     await app.bot.send_message(chat_id=chat_id, text="🚀 <b>Step 3/5 — Verifying CAPTCHA</b>", parse_mode="HTML")
     try:
         link = await run_step(
-            continue_acsr_flow, session["driver"], session["account_info"], session["token"], text,
+            uid, continue_acsr_flow, session["driver"], session["account_info"], session["token"], text,
             label="captcha",
         )
     except asyncio.TimeoutError:
@@ -698,7 +818,7 @@ async def continue_after_captcha(uid, text, app):
             await _fail(uid, chat_id, app, f"❌ <b>CAPTCHA failed</b>\n\nGave up after {limit} attempts.")
             return
         try:
-            fresh = await run_step(download_captcha, session["driver"], label="recaptcha")
+            fresh = await run_step(uid, download_captcha, session["driver"], label="recaptcha")
         except asyncio.TimeoutError:
             await _fail(uid, chat_id, app, "⏱ <b>Could not fetch a new CAPTCHA.</b>")
             return
@@ -720,7 +840,7 @@ async def continue_after_captcha(uid, text, app):
     await app.bot.send_message(chat_id=chat_id, text="🚀 <b>Step 4/5 — Setting new password</b>", parse_mode="HTML")
     try:
         actual = await run_step(
-            perform_password_reset, link, session["email"], session.get("desired_password"),
+            uid, perform_password_reset, link, session["email"], session.get("desired_password"),
             label="reset",
         )
     except asyncio.TimeoutError:
@@ -747,7 +867,7 @@ async def continue_after_captcha(uid, text, app):
 
 
 async def job_wrapper(uid, email, password, newpass, chat_id, app):
-    cap = float(store.config.get("job_timeout", 900))
+    cap = float(store.config.get("job_timeout", 1800))
     try:
         await asyncio.wait_for(
             process_account_full(email, password, uid, chat_id, newpass, app), cap
@@ -759,7 +879,7 @@ async def job_wrapper(uid, email, password, newpass, chat_id, app):
         raise
     except Exception as exc:
         traceback.print_exc()
-        await _fail(uid, chat_id, app, f"❌ <b>Unexpected error</b>\n\n{h(exc)}")
+        await _fail(uid, chat_id, app, friendly_error(exc))
     finally:
         if store.sessions.get(uid):
             await _cleanup(uid)
@@ -855,7 +975,8 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "<code>/codes</code> · <code>/expirecode &lt;code&gt;</code>\n"
         "<code>/auth &lt;id&gt; [days]</code> · <code>/unauth &lt;id&gt;</code> · <code>/users</code>\n"
         "<code>/ban &lt;id&gt; [reason]</code> · <code>/unban &lt;id&gt;</code> · <code>/banned</code>\n"
-        "<code>/addcredits &lt;id&gt; &lt;n&gt;</code> · <code>/panel</code> · <code>/broadcast &lt;msg&gt;</code> · <code>/audit</code>"
+        "<code>/addcredits &lt;id&gt; &lt;n&gt;</code> · <code>/panel</code> · <code>/broadcast &lt;msg&gt;</code> · <code>/audit</code>\n"
+        "<code>/drivercheck</code> — verify Chrome/ChromeDriver"
     )
     await update.effective_message.reply_text(text, parse_mode="HTML")
 
@@ -1182,6 +1303,36 @@ async def audit_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text("🧾 <b>Recent audit</b>\n\n" + "\n".join(lines), parse_mode="HTML")
 
 
+async def drivercheck_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await gate(update, need_admin=True):
+        return
+    msg = update.effective_message
+    await msg.reply_text("🔬 Launching a throwaway headless browser…", parse_mode="HTML")
+
+    def _probe():
+        from automation.driver import create_driver
+        driver = create_driver()
+        try:
+            driver.get("data:text/html,<title>ok</title><h1>ok</h1>")
+            return driver.execute_script("return navigator.userAgent")
+        finally:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+
+    try:
+        ua = await run_step(update.effective_user.id, _probe, label="drivercheck")
+    except asyncio.TimeoutError:
+        await msg.reply_text("⏱ Probe timed out.", parse_mode="HTML")
+        return
+    except Exception as exc:
+        traceback.print_exc()
+        await msg.reply_text(friendly_error(exc), parse_mode="HTML")
+        return
+    await msg.reply_text(f"✅ <b>Driver OK</b>\n\n{c(ua)}", parse_mode="HTML")
+
+
 async def panel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await gate(update, need_admin=True):
         return
@@ -1368,15 +1519,24 @@ async def sweeper(app):
             traceback.print_exc()
 
 
+BOOTED_AT = now()
+
+
 async def health_server():
     """Render kills web services with no bound port; this keeps it alive."""
     port = os.environ.get("PORT")
     if not port:
-        return
+        return None
     from aiohttp import web
 
     async def ping(_):
-        return web.Response(text="ok")
+        return web.json_response({
+            "ok": True,
+            "chrome": os.path.exists(CHROME_BIN),
+            "chromedriver": os.path.exists(CHROMEDRIVER_PATH),
+            "jobs": len(store.sessions),
+            "uptime": int(now() - BOOTED_AT),
+        })
 
     app = web.Application()
     app.router.add_get("/", ping)
@@ -1427,7 +1587,22 @@ def resolve_token():
     return (store.config.get("telegram_token") or "").strip() or None
 
 
+def preflight():
+    for label, path in (("CHROME_BIN", CHROME_BIN), ("CHROMEDRIVER_PATH", CHROMEDRIVER_PATH)):
+        if os.path.exists(path):
+            try:
+                out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=20)
+                print(f"[preflight] {label} ok: {(out.stdout or out.stderr).strip()}")
+            except Exception as exc:
+                print(f"[preflight] {label} present but failed --version: {exc}")
+        else:
+            print(f"[preflight] {label} MISSING at {path}")
+    print(f"[preflight] DATA_DIR={DATA_DIR} writable={os.access(DATA_DIR, os.W_OK)}")
+    print(f"[preflight] SE_OFFLINE={os.environ.get('SE_OFFLINE')}")
+
+
 def main():
+    preflight()
     token = resolve_token()
     if not token:
         print(
@@ -1454,6 +1629,7 @@ def main():
         "users": users_handler, "addcredits": addcredits_handler, "ban": ban_handler,
         "unban": unban_handler, "banned": banned_handler, "audit": audit_handler,
         "broadcast": broadcast_handler, "set_webhook": set_webhook_handler,
+        "drivercheck": drivercheck_handler,
     }.items():
         app.add_handler(CommandHandler(name, fn))
 
