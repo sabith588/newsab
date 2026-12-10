@@ -52,9 +52,7 @@ def create_driver(headless=False):
     options.add_argument("--no-default-browser-check")
     options.add_argument("--password-store=basic")
 
-    # account.microsoft.com drops HTTP/2 streams on this egress path
-    # (curl 92 / ERR_CONNECTION_TIMED_OUT); HTTP/1.1 is fine everywhere
-    options.add_argument("--disable-http2")
+    # UDP/QUIC is unreliable from hosted runners
     options.add_argument("--disable-quic")
 
     resolver = os.environ.get("HOST_RESOLVER_RULES")
