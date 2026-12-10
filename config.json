@@ -1,0 +1,13 @@
+{
+  "telegram_token": null,
+  "admin_ids": [],
+  "webhook_url": null,
+  "captcha_channel_id": null,
+  "bot_enabled": true,
+  "credits_enabled": false,
+  "credit_cost": 1,
+  "expiry_warning_hours": 24,
+  "max_captcha_attempts": 3,
+  "step_timeout": 300,
+  "job_timeout": 1800
+}
