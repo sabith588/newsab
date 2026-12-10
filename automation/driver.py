@@ -33,7 +33,9 @@ def _first_existing(candidates):
 def create_driver(headless=False):
 
     options = Options()
-    options.page_load_strategy = "eager"
+    # "eager" returns on DOMContentLoaded; the Microsoft pages are SPAs whose
+    # forms are not in the DOM yet, so a bridge/proof page gets counted as loaded
+    options.page_load_strategy = "normal"
 
     options.add_argument("--headless=new")
     options.add_argument("--disable-gpu")
@@ -42,7 +44,6 @@ def create_driver(headless=False):
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-setuid-sandbox")
     options.add_argument("--disable-dev-shm-usage")
-    options.add_argument("--incognito")
     options.add_argument("--disable-webauthn")
     options.add_argument("--disable-background-networking")
     options.add_argument("--disable-component-update")
@@ -53,6 +54,13 @@ def create_driver(headless=False):
     options.add_argument("--no-first-run")
     options.add_argument("--no-default-browser-check")
     options.add_argument("--password-store=basic")
+
+    # login.microsoft.com is what the fido bridge lives on; when the container
+    # cannot resolve it, map it manually e.g.
+    #   HOST_RESOLVER_RULES="MAP login.microsoft.com 20.190.151.7"
+    resolver = os.environ.get("HOST_RESOLVER_RULES")
+    if resolver:
+        options.add_argument(f"--host-resolver-rules={resolver}")
 
     webauthn_features = [
         "WebAuthentication",
@@ -120,7 +128,7 @@ def create_driver(headless=False):
     )
     print("[driver] started")
 
-    driver.set_page_load_timeout(45)
+    driver.set_page_load_timeout(60)
     driver.set_script_timeout(30)
 
     try:
