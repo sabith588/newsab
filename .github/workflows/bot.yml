@@ -49,10 +49,12 @@ jobs:
 
       - name: Egress check
         run: |
-          for host in account.live.com account.microsoft.com login.microsoft.com login.live.com; do
-            h2=$(curl -4 -sS -o /dev/null -w '%{http_code} %{time_total}s' --max-time 10 "https://$host" 2>&1 | tr '\n' ' ')
-            h1=$(curl -4 --http1.1 -sS -o /dev/null -w '%{http_code} %{time_total}s' --max-time 10 "https://$host" 2>&1 | tr '\n' ' ')
-            echo "$host  h2=[$h2]  h1=[$h1]"
+          for host in account.live.com login.microsoft.com login.live.com; do
+            echo "$host -> $(curl -4 -sS -o /dev/null -w '%{http_code} %{time_total}s' --max-time 10 "https://$host" 2>&1 | tr '\n' ' ')"
+          done
+          echo "--- optional info hosts (failure here is fine) ---"
+          for url in https://account.live.com/summarypage.aspx https://account.microsoft.com; do
+            echo "$url -> $(curl -4 -sS -o /dev/null -w '%{http_code} %{time_total}s' --max-time 10 "$url" 2>&1 | tr '\n' ' ')"
           done
 
       - name: Match chromedriver to Chrome
