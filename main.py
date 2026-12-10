@@ -1350,7 +1350,24 @@ async def panel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.effective_message.reply_text(panel_text(), parse_mode="HTML", reply_markup=panel_keyboard())
 
-
+async def netcheck_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await gate(update, need_admin=True):
+        return
+    import socket
+    lines = []
+    for host in ("account.live.com", "account.microsoft.com", "login.microsoft.com", "login.live.com"):
+        started = now()
+        try:
+            sock = socket.create_connection((host, 443), timeout=6)
+            family = "v6" if sock.family == socket.AF_INET6 else "v4"
+            sock.close()
+            lines.append(f"✅ {c(host)} ({family}) — {int((now() - started) * 1000)}ms")
+        except OSError as exc:
+            lines.append(f"❌ {c(host)} — {h(type(exc).__name__)}")
+    await update.effective_message.reply_text(
+        "🌐 <b>Egress check</b>\n\n" + "\n".join(lines), parse_mode="HTML"
+    )
+  
 async def broadcast_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await gate(update, need_admin=True):
         return
@@ -1756,6 +1773,7 @@ def main():
     )
 
     for name, fn in {
+        "netcheck": netcheck_handler,
         "start": start_handler, "help": help_handler, "redeemcode": redeem_handler,
         "process": process_handler, "xbox": xbox_handler, "cancel": cancel_handler,
         "status": status_handler, "stats": stats_handler, "credits": credits_handler,
