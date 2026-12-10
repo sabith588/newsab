@@ -21,13 +21,15 @@ COUNTRIES = {country.name for country in pycountry.countries}
 
 CHANGE_URL = "https://account.live.com/password/Change"
 PROFILE_URL = "https://account.microsoft.com/profile"
+LOGIN_URL = "https://login.live.com/"
 
 CHOOSER_SELECTORS = (
     "//div[@data-testid='tile']",
     "//div[@role='button']",
     "//div[contains(@class,'tile')]",
 )
-PROMPT_LABELS = ("Yes", "Continue", "Stay signed in", "Sign in", "Next")
+EMAIL_SELECTORS = ("#usernameEntry", "#i0116", "input[name='loginfmt']", "input[type='email']")
+PROMPT_LABELS = ("Yes", "Continue", "Stay signed in", "Next")
 
 DATA_DIR = os.environ.get("DATA_DIR") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data"
@@ -77,7 +79,7 @@ def host_for(domain):
         return "https://login.microsoftonline.com/"
     if d.endswith("microsoft.com"):
         return "https://account.microsoft.com/"
-    return "https://login.live.com/"
+    return LOGIN_URL
 
 
 def normalize(cookie, now):
@@ -91,23 +93,31 @@ def normalize(cookie, now):
                 continue
         if key == "expiry":
             try:
-                val = int(float(val))
+                stamp = int(float(val))
             except (TypeError, ValueError):
-                continue
-            if val <= now:
-                continue
+                stamp = None
+            if stamp and stamp > now:
+                out["expiry"] = stamp
+            # stale or zero -> leave the key off so it is sent as a session cookie
+            continue
         if key in ("secure", "httpOnly"):
             val = bool(val)
         out[key] = val
-    out.setdefault("domain", ".live.com")
-    out.setdefault("path", "/")
+
+    if out.get("name", "").startswith("__Host-"):
+        out.pop("domain", None)      # __Host- must be host-only
+        out["path"] = "/"
+        out["secure"] = True
+    else:
+        out.setdefault("domain", ".live.com")
+        out.setdefault("path", "/")
     return out
 
 
 def _buckets(cookies):
     out = {}
     for cookie in cookies:
-        out.setdefault(host_for(cookie["domain"]), []).append(cookie)
+        out.setdefault(host_for(cookie.get("domain")), []).append(cookie)
     return out
 
 
@@ -132,13 +142,32 @@ def _visible_password_fields(driver):
     return out
 
 
-def _settle(driver, email, timeout=25):
-    """Click through account pickers and consent prompts.
+def _submit_email(driver, email):
+    for selector in EMAIL_SELECTORS:
+        try:
+            field = driver.find_element(By.CSS_SELECTOR, selector)
+            if not field.is_displayed() or field.get_attribute("value"):
+                continue
+            field.clear()
+            field.send_keys(clean_text(email))
+            field.send_keys(Keys.RETURN)
+            print("[cookies] filled email on sign-in page")
+            time.sleep(3)
+            return True
+        except WebDriverException:
+            continue
+    return False
 
-    Returns "form" when a password field is usable, "done" when the change
-    already landed, "timeout" otherwise.
+
+def _settle(driver, email, timeout=25):
+    """Clear pickers, consent prompts and sign-in forms.
+
+    Returns "form" on a usable password field, "done" once the change landed,
+    "timeout" otherwise.
     """
     deadline = time.time() + timeout
+    tried_email = False
+
     while time.time() < deadline:
         if _visible_password_fields(driver):
             return "form"
@@ -171,6 +200,10 @@ def _settle(driver, email, timeout=25):
             if clicked:
                 break
         if clicked:
+            continue
+
+        if not tried_email and _submit_email(driver, email):
+            tried_email = True
             continue
 
         for label in PROMPT_LABELS:
@@ -299,6 +332,12 @@ def change_password_with_cookies(cookie_text, new_password, uid=0):
                 except Exception as exc:
                     print(f"[cookies] skip {cookie['name']}: {exc}")
 
+        try:
+            driver.get(LOGIN_URL)
+        except TimeoutException:
+            pass
+        time.sleep(2)
+
         info = {"email": email, "cid": cid}
         fields = []
 
@@ -321,7 +360,7 @@ def change_password_with_cookies(cookie_text, new_password, uid=0):
                 pass
             time.sleep(3)
 
-        if not info.get("name") and not fields:
+        if not fields and not info.get("name"):
             try:
                 driver.get(PROFILE_URL)
                 _settle(driver, email, timeout=10)
@@ -329,11 +368,11 @@ def change_password_with_cookies(cookie_text, new_password, uid=0):
             except TimeoutException:
                 pass
 
+        # one password box means we are on the sign-in page, not the change form
+        if len(fields) == 1:
+            return {"error": "session_invalid", "screenshot": _screenshot(driver, uid), **info}
         if not fields and not info.get("name"):
-            if driver.find_elements(By.LINK_TEXT, "Sign in"):
-                return {"error": "session_invalid", **info}
-            return {"error": "form_not_found", "screenshot": _screenshot(driver, uid), **info}
-
+            return {"error": "session_invalid", "screenshot": _screenshot(driver, uid), **info}
         if len(fields) >= 3:
             return {"error": "current_password_required", **info}
         if len(fields) < 2:
