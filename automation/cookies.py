@@ -38,6 +38,26 @@ CHOOSER_SELECTORS = (
 EMAIL_SELECTORS = ("#usernameEntry", "#i0116", "input[name='loginfmt']", "input[type='email']")
 PROMPT_LABELS = ("Yes", "Continue", "Stay signed in", "Next")
 
+# the passkey / phone interstitial has no password box and blocks everything
+FIDO_URL_MARKERS = ("bridge/fido", "/fido")
+FIDO_TITLE_MARKERS = ("get your phone ready", "sign in with your phone")
+FIDO_ESCAPES = (
+    "Use your password instead",
+    "Other ways to sign in",
+    "Sign in another way",
+    "Skip for now",
+    "Cancel",
+)
+
+NET_ERROR_MARKERS = (
+    "this site can't be reached",
+    "this site can’t be reached",
+    "err_name_not_resolved",
+    "err_connection",
+    "err_timed_out",
+    "err_internet_disconnected",
+)
+
 DATA_DIR = os.environ.get("DATA_DIR") or os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data"
 )
@@ -178,6 +198,75 @@ def _wait_ready(driver, timeout=20):
     return False
 
 
+def _page(driver):
+    try:
+        return (driver.current_url or ""), (driver.title or "")
+    except WebDriverException:
+        return "", ""
+
+
+def _is_fido(driver):
+    url, title = _page(driver)
+    url, title = url.lower(), title.lower()
+    return any(m in url for m in FIDO_URL_MARKERS) or any(m in title for m in FIDO_TITLE_MARKERS)
+
+
+def _is_net_error(driver):
+    try:
+        source = driver.page_source.lower()
+    except WebDriverException:
+        return False
+    return any(marker in source for marker in NET_ERROR_MARKERS)
+
+
+def _escape_fido(driver):
+    """Get off the passkey interstitial and back onto a password page."""
+    if not _is_fido(driver):
+        return False
+    for label in FIDO_ESCAPES:
+        try:
+            for element in driver.find_elements(
+                By.XPATH,
+                f"//button[normalize-space()='{label}'] | "
+                f"//a[normalize-space()='{label}'] | "
+                f"//*[@role='button'][normalize-space()='{label}'] | "
+                f"//*[@id='idBtn_Back']",
+            ):
+                try:
+                    if not element.is_displayed():
+                        continue
+                    element.click()
+                    print(f"[cookies] escaped fido via {label!r}")
+                    time.sleep(3)
+                    return True
+                except WebDriverException:
+                    continue
+        except WebDriverException:
+            continue
+    # bridge JS dead (login.microsoft.com unreachable) -> hard reset to sign-in
+    try:
+        driver.get(LOGIN_URL)
+        _wait_ready(driver, 15)
+        print("[cookies] fido bridge unreachable, reset to sign-in")
+        return True
+    except TimeoutException:
+        return False
+
+
+def _goto(driver, url, tries=2, ready=20):
+    for attempt in range(tries):
+        try:
+            driver.get(url)
+            _wait_ready(driver, ready)
+            if not _is_net_error(driver):
+                return True
+            print(f"[cookies] network error on {url} (try {attempt + 1}/{tries})")
+        except TimeoutException:
+            print(f"[cookies] timeout loading {url} (try {attempt + 1}/{tries})")
+        time.sleep(2)
+    return False
+
+
 def _submit_email(driver, email):
     for selector in EMAIL_SELECTORS:
         try:
@@ -196,10 +285,10 @@ def _submit_email(driver, email):
 
 
 def _settle(driver, email, timeout=25):
-    """Clear pickers, consent prompts and sign-in forms.
+    """Clear pickers, consent prompts, fido bridges and sign-in forms.
 
     Returns "form" on a usable password field, "done" once the change landed,
-    "timeout" otherwise.
+    "fido" if we are parked on the passkey interstitial, "timeout" otherwise.
     """
     deadline = time.time() + timeout
     tried_email = False
@@ -214,6 +303,11 @@ def _settle(driver, email, timeout=25):
             source = ""
         if "password has been changed" in source or "your password was changed" in source:
             return "done"
+
+        if _is_fido(driver):
+            if _escape_fido(driver):
+                continue
+            return "fido"
 
         clicked = False
         for selector in CHOOSER_SELECTORS:
@@ -341,18 +435,20 @@ def _screenshot(driver, uid):
 
 def _diag(driver, uid):
     """Log where we actually got stuck, then capture that frame."""
-    try:
-        print(f"[cookies] stuck on {driver.current_url!r} title={driver.title!r}")
-    except WebDriverException:
-        pass
+    url, title = _page(driver)
+    print(f"[cookies] stuck on {url!r} title={title!r} fido={_is_fido(driver)} "
+          f"net={_is_net_error(driver)}")
     return _screenshot(driver, uid)
 
 
 def _on_change_page(driver):
-    try:
-        return "password/change" in (driver.current_url or "").lower()
-    except WebDriverException:
-        return False
+    url, _ = _page(driver)
+    return "password/change" in url.lower()
+
+
+def _on_signin_page(driver):
+    url, _ = _page(driver)
+    return "login.live.com/login.srf" in url.lower() or "login.srf" in url.lower()
 
 
 def change_password_with_cookies(cookie_text, new_password, uid=0):
@@ -386,38 +482,40 @@ def change_password_with_cookies(cookie_text, new_password, uid=0):
                 except Exception as exc:
                     print(f"[cookies] skip {cookie['name']}: {exc}")
 
-        try:
-            driver.get(LOGIN_URL)
-        except TimeoutException:
-            pass
-        _wait_ready(driver, 10)
+        _goto(driver, LOGIN_URL, ready=10)
         time.sleep(2)
 
         info = {"email": email, "cid": cid}
         fields = []
+        saw_fido = False
+        saw_net = False
 
         for attempt in range(3):
             # /proofs/manage mints the account.live.com proof session; going
             # straight to /password/Change without it lands on a proof page
             # with no password fields at all
-            try:
-                driver.get(PROOFS_URL)
-            except TimeoutException:
-                pass
-            _wait_ready(driver, 15)
+            _goto(driver, PROOFS_URL, ready=15)
             _settle(driver, email, timeout=10)
+            if _is_fido(driver):
+                saw_fido = True
+                _escape_fido(driver)
 
-            try:
-                driver.get(CHANGE_URL)
-            except TimeoutException:
-                pass
-            _wait_ready(driver, 20)
+            _goto(driver, CHANGE_URL, ready=20)
+            if _is_net_error(driver):
+                saw_net = True
 
             state = _settle(driver, email)
+            if state == "fido":
+                saw_fido = True
             fields = _wait_fields(driver, 8)
             print(f"[cookies] attempt {attempt + 1}/3 state={state} fields={len(fields)}")
             if fields or state == "done":
                 break
+
+            # bounced to the password box after the bridge -> old password needed
+            if _on_signin_page(driver) and _visible_password_fields(driver):
+                return {"error": "current_password_required",
+                        "screenshot": _diag(driver, uid), **info}
 
             if _on_change_page(driver):
                 time.sleep(3)
@@ -425,13 +523,10 @@ def change_password_with_cookies(cookie_text, new_password, uid=0):
                 if fields:
                     break
 
-            shot = _diag(driver, uid)
-            try:
-                driver.get(PROFILE_URL)
-                _settle(driver, email, timeout=10)
-                info.update(_profile(driver))
-            except TimeoutException:
-                pass
+            _diag(driver, uid)
+            _goto(driver, PROFILE_URL, ready=15)
+            _settle(driver, email, timeout=10)
+            info.update(_profile(driver))
             if info.get("name"):
                 print(f"[cookies] session alive ({info['name']}), retrying")
             time.sleep(3)
@@ -439,18 +534,20 @@ def change_password_with_cookies(cookie_text, new_password, uid=0):
         if not fields:
             shot = _diag(driver, uid)
             if not info.get("name"):
-                try:
-                    driver.get(PROFILE_URL)
-                    _settle(driver, email, timeout=10)
-                    info.update(_profile(driver))
-                except TimeoutException:
-                    pass
-            if not info.get("name"):
-                return {"error": "session_invalid", "screenshot": shot, **info}
-            return {"error": "form_not_found", "screenshot": shot, **info}
+                _goto(driver, PROFILE_URL, ready=15)
+                _settle(driver, email, timeout=10)
+                info.update(_profile(driver))
+            if info.get("name"):
+                # session is provably alive, we just never got the form
+                return {"error": "form_not_found", "screenshot": shot, **info}
+            if saw_fido or _is_fido(driver):
+                return {"error": "fido_bridge", "screenshot": shot, **info}
+            if saw_net or _is_net_error(driver):
+                return {"error": "network", "screenshot": shot, **info}
+            return {"error": "session_invalid", "screenshot": shot, **info}
 
         # a single box on the change page is the current-password prompt;
-        # a single box anywhere else means we got bounced to sign-in
+        # a single box on sign-in means we got bounced back to auth
         if len(fields) == 1:
             error = "current_password_required" if _on_change_page(driver) else "session_invalid"
             return {"error": error, "screenshot": _diag(driver, uid), **info}
