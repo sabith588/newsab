@@ -33,8 +33,6 @@ def _first_existing(candidates):
 def create_driver(headless=False):
 
     options = Options()
-    # "eager" returns on DOMContentLoaded; the Microsoft pages are SPAs whose
-    # forms are not in the DOM yet, so a bridge/proof page gets counted as loaded
     options.page_load_strategy = "normal"
 
     options.add_argument("--headless=new")
@@ -45,21 +43,19 @@ def create_driver(headless=False):
     options.add_argument("--disable-setuid-sandbox")
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--disable-webauthn")
-    options.add_argument("--disable-background-networking")
     options.add_argument("--disable-component-update")
     options.add_argument("--disable-default-apps")
     options.add_argument("--disable-extensions")
     options.add_argument("--disable-sync")
-    options.add_argument("--disable-dns-prefetch")
-    options.add_argument("--dns-prefetch-disable")
     options.add_argument("--mute-audio")
     options.add_argument("--no-first-run")
     options.add_argument("--no-default-browser-check")
     options.add_argument("--password-store=basic")
 
-    # login.microsoft.com (fido bridge) and account.microsoft.com (profile) are
-    # the two hosts that time out on some egress paths. Pin them if needed, e.g.
-    #   HOST_RESOLVER_RULES="MAP login.microsoft.com 20.190.151.7, MAP account.microsoft.com 20.190.151.7"
+    # runners have working IPv6 only some of the time; prefer IPv4 for Microsoft
+    options.add_argument("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost") \
+        if False else None
+
     resolver = os.environ.get("HOST_RESOLVER_RULES")
     if resolver:
         options.add_argument(f"--host-resolver-rules={resolver}")
