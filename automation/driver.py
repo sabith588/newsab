@@ -59,6 +59,12 @@ def create_driver(headless=False):
     if resolver:
         options.add_argument(f"--host-resolver-rules={resolver}")
 
+    # Optional proxy
+    proxy = os.environ.get("PROXY_SERVER")
+    if proxy:
+        print(f"[driver] proxy={proxy}")
+        options.add_argument(f"--proxy-server={proxy}")
+
     webauthn_features = [
         "WebAuthentication",
         "WebAuthn",
@@ -75,7 +81,9 @@ def create_driver(headless=False):
         ])
         options.add_argument("--disable-webauthn-uvpa")
 
-    options.add_argument(f"--disable-features={','.join(webauthn_features)}")
+    options.add_argument(
+        f"--disable-features={','.join(webauthn_features)}"
+    )
 
     prefs = {
         "credentials_enable_autosignin": False,
@@ -102,8 +110,14 @@ def create_driver(headless=False):
 
     options.add_argument(f"user-agent={user_agent}")
 
-    options.add_experimental_option("excludeSwitches", ["enable-automation"])
-    options.add_experimental_option("useAutomationExtension", False)
+    options.add_experimental_option(
+        "excludeSwitches",
+        ["enable-automation"]
+    )
+    options.add_experimental_option(
+        "useAutomationExtension",
+        False
+    )
 
     chrome_bin = _first_existing(CHROME_CANDIDATES)
     driver_bin = _first_existing(DRIVER_CANDIDATES)
@@ -116,13 +130,15 @@ def create_driver(headless=False):
 
     if not driver_bin:
         raise RuntimeError(
-            "chromedriver not found. Looked in: " + ", ".join(p for p in DRIVER_CANDIDATES if p)
+            "chromedriver not found. Looked in: "
+            + ", ".join(p for p in DRIVER_CANDIDATES if p)
         )
 
     driver = webdriver.Chrome(
         service=Service(executable_path=driver_bin),
         options=options,
     )
+
     print("[driver] started")
 
     driver.set_page_load_timeout(45)
@@ -137,8 +153,12 @@ Object.defineProperty(navigator, 'webdriver', {
     get: () => undefined
 });
 window.navigator.chrome = { runtime: {} };
-Object.defineProperty(navigator, 'plugins', { get: () => [1,2,3] });
-Object.defineProperty(navigator, 'languages', { get: () => ['en-US','en'] });
+Object.defineProperty(navigator, 'plugins', {
+    get: () => [1,2,3]
+});
+Object.defineProperty(navigator, 'languages', {
+    get: () => ['en-US','en']
+});
 """
             },
         )
