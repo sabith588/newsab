@@ -50,14 +50,16 @@ def create_driver(headless=False):
     options.add_argument("--disable-default-apps")
     options.add_argument("--disable-extensions")
     options.add_argument("--disable-sync")
+    options.add_argument("--disable-dns-prefetch")
+    options.add_argument("--dns-prefetch-disable")
     options.add_argument("--mute-audio")
     options.add_argument("--no-first-run")
     options.add_argument("--no-default-browser-check")
     options.add_argument("--password-store=basic")
 
-    # login.microsoft.com is what the fido bridge lives on; when the container
-    # cannot resolve it, map it manually e.g.
-    #   HOST_RESOLVER_RULES="MAP login.microsoft.com 20.190.151.7"
+    # login.microsoft.com (fido bridge) and account.microsoft.com (profile) are
+    # the two hosts that time out on some egress paths. Pin them if needed, e.g.
+    #   HOST_RESOLVER_RULES="MAP login.microsoft.com 20.190.151.7, MAP account.microsoft.com 20.190.151.7"
     resolver = os.environ.get("HOST_RESOLVER_RULES")
     if resolver:
         options.add_argument(f"--host-resolver-rules={resolver}")
@@ -128,7 +130,7 @@ def create_driver(headless=False):
     )
     print("[driver] started")
 
-    driver.set_page_load_timeout(60)
+    driver.set_page_load_timeout(45)
     driver.set_script_timeout(30)
 
     try:
