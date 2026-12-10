@@ -42,6 +42,24 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Force IPv4
+        run: |
+          sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
+          sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
+
+      - name: Egress check
+        run: |
+          fail=0
+          for host in account.live.com account.microsoft.com login.microsoft.com login.live.com; do
+            out=$(curl -4 -sS -o /dev/null -w '%{http_code} %{time_total}s' --max-time 10 "https://$host" 2>&1) || fail=$((fail+1))
+            echo "$host -> $out"
+          done
+          echo "failures: $fail"
+          if [ "$fail" -ge 3 ]; then
+            echo "::error::Microsoft hosts unreachable from this runner"
+            exit 1
+          fi
+
       - name: Match chromedriver to Chrome
         run: bash scripts/setup-chrome.sh
 
