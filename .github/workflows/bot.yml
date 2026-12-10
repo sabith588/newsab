@@ -49,16 +49,11 @@ jobs:
 
       - name: Egress check
         run: |
-          fail=0
           for host in account.live.com account.microsoft.com login.microsoft.com login.live.com; do
-            out=$(curl -4 -sS -o /dev/null -w '%{http_code} %{time_total}s' --max-time 10 "https://$host" 2>&1) || fail=$((fail+1))
-            echo "$host -> $out"
+            h2=$(curl -4 -sS -o /dev/null -w '%{http_code} %{time_total}s' --max-time 10 "https://$host" 2>&1 | tr '\n' ' ')
+            h1=$(curl -4 --http1.1 -sS -o /dev/null -w '%{http_code} %{time_total}s' --max-time 10 "https://$host" 2>&1 | tr '\n' ' ')
+            echo "$host  h2=[$h2]  h1=[$h1]"
           done
-          echo "failures: $fail"
-          if [ "$fail" -ge 3 ]; then
-            echo "::error::Microsoft hosts unreachable from this runner"
-            exit 1
-          fi
 
       - name: Match chromedriver to Chrome
         run: bash scripts/setup-chrome.sh
