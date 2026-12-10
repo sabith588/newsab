@@ -108,8 +108,13 @@ def _install_selenium_shim():
         for flag in CHROME_FLAGS:
             if flag not in existing:
                 opts.add_argument(flag)
-        if opts.page_load_strategy in (None, "normal"):
-            opts.page_load_strategy = os.environ.get("CHROME_LOAD_STRATEGY", "eager")
+        resolver = os.environ.get("HOST_RESOLVER_RULES")
+        if resolver and "host-resolver-rules" not in existing:
+            opts.add_argument(f"--host-resolver-rules={resolver}")
+        # respect whatever the caller set (driver.py asks for "normal");
+        # only fall back when nothing was chosen
+        if opts.page_load_strategy is None:
+            opts.page_load_strategy = os.environ.get("CHROME_LOAD_STRATEGY", "normal")
         if have_chrome:
             opts.binary_location = CHROME_BIN
 
@@ -191,7 +196,7 @@ CONFIG_DEFAULTS = {
     "credit_cost": 1,
     "expiry_warning_hours": 24,
     "max_captcha_attempts": 3,
-    "step_timeout": 300,
+    "step_timeout": 420,
     "job_timeout": 1800,
 }
 
@@ -625,7 +630,7 @@ def _drop_executor(uid):
 
 
 async def run_step(uid, fn, *args, label="step"):
-    timeout = float(store.config.get("step_timeout", 300))
+    timeout = float(store.config.get("step_timeout", 420))
     loop = asyncio.get_running_loop()
     started = now()
     try:
@@ -736,7 +741,7 @@ async def process_account_full(email, password, uid, chat_id, newpass, app):
     except asyncio.TimeoutError:
         await _fail(uid, chat_id, app,
                     f"⏱ <b>Login timed out</b>\n\n{c(email)} did not respond within "
-                    f"{store.config.get('step_timeout', 300)}s. Check the logs for the slow stage "
+                    f"{store.config.get('step_timeout', 420)}s. Check the logs for the slow stage "
                     "and retry.")
         return
 
@@ -1493,6 +1498,8 @@ async def cookie_flow(uid, chat_id, app, cookie_text, newpass):
         "no_identity": "Could not read the email from <code>MSPPre</code>.",
         "session_invalid": "Session is dead. Re-export while logged in and send again.",
         "form_not_found": "Change-password page did not load.",
+        "fido_bridge": "Hit Microsoft's passkey/phone prompt and could not get back to the password box.",
+        "network": "Network could not reach a Microsoft page — retry, the jar is probably fine.",
         "current_password_required": "Microsoft wants the current password on this session — old password needed.",
         "rejected": "New password was rejected by the form.",
         "unverified": "Submitted, but no confirmation appeared.",
