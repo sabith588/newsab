@@ -24,6 +24,11 @@ PROOFS_URL = "https://account.live.com/proofs/manage"
 PROFILE_URL = "https://account.microsoft.com/profile"
 LOGIN_URL = "https://login.live.com/"
 
+# account.microsoft.com is only used for name/dob/region; it is routinely
+# unreachable from some hosts, so it gets a short leash and never blocks
+PROFILE_LOAD_TIMEOUT = 15
+MAIN_LOAD_TIMEOUT = 45
+
 HOSTS = (
     ("microsoftonline.com", "https://login.microsoftonline.com/"),
     ("live.com", "https://account.live.com/"),
@@ -56,6 +61,7 @@ NET_ERROR_MARKERS = (
     "err_connection",
     "err_timed_out",
     "err_internet_disconnected",
+    "err_address_unreachable",
 )
 
 DATA_DIR = os.environ.get("DATA_DIR") or os.path.join(
@@ -253,18 +259,30 @@ def _escape_fido(driver):
         return False
 
 
-def _goto(driver, url, tries=2, ready=20):
-    for attempt in range(tries):
+def _goto(driver, url, tries=2, ready=20, load_timeout=MAIN_LOAD_TIMEOUT):
+    """Navigate with a bounded page-load timeout and retries on network errors."""
+    try:
+        driver.set_page_load_timeout(load_timeout)
+    except WebDriverException:
+        pass
+    try:
+        for attempt in range(tries):
+            try:
+                driver.get(url)
+                _wait_ready(driver, ready)
+                if not _is_net_error(driver):
+                    return True
+                print(f"[cookies] network error on {url} (try {attempt + 1}/{tries})")
+            except TimeoutException:
+                print(f"[cookies] timeout loading {url} (try {attempt + 1}/{tries})")
+            if attempt + 1 < tries:
+                time.sleep(1)
+        return False
+    finally:
         try:
-            driver.get(url)
-            _wait_ready(driver, ready)
-            if not _is_net_error(driver):
-                return True
-            print(f"[cookies] network error on {url} (try {attempt + 1}/{tries})")
-        except TimeoutException:
-            print(f"[cookies] timeout loading {url} (try {attempt + 1}/{tries})")
-        time.sleep(2)
-    return False
+            driver.set_page_load_timeout(MAIN_LOAD_TIMEOUT)
+        except WebDriverException:
+            pass
 
 
 def _submit_email(driver, email):
@@ -288,7 +306,8 @@ def _settle(driver, email, timeout=25):
     """Clear pickers, consent prompts, fido bridges and sign-in forms.
 
     Returns "form" on a usable password field, "done" once the change landed,
-    "fido" if we are parked on the passkey interstitial, "timeout" otherwise.
+    "fido" if we are parked on the passkey interstitial, "net" on a dead page,
+    "timeout" otherwise.
     """
     deadline = time.time() + timeout
     tried_email = False
@@ -308,6 +327,10 @@ def _settle(driver, email, timeout=25):
             if _escape_fido(driver):
                 continue
             return "fido"
+
+        if any(marker in source for marker in NET_ERROR_MARKERS):
+            # nothing to click on an error page; don't burn the whole timeout
+            return "net"
 
         clicked = False
         for selector in CHOOSER_SELECTORS:
@@ -388,6 +411,17 @@ def _profile(driver):
     return info
 
 
+def _scrape_profile(driver, info):
+    """Best-effort only — account.microsoft.com is often unreachable."""
+    if info.get("name"):
+        return
+    if not _goto(driver, PROFILE_URL, tries=1, ready=10, load_timeout=PROFILE_LOAD_TIMEOUT):
+        print("[cookies] profile unreachable, continuing without it")
+        return
+    _settle(driver, info["email"], timeout=8)
+    info.update(_profile(driver))
+
+
 def _submit(driver, last_field):
     for selector in ("#iSignIn", "button[type='submit']", "input[type='submit']"):
         try:
@@ -448,7 +482,7 @@ def _on_change_page(driver):
 
 def _on_signin_page(driver):
     url, _ = _page(driver)
-    return "login.live.com/login.srf" in url.lower() or "login.srf" in url.lower()
+    return "login.srf" in url.lower()
 
 
 def change_password_with_cookies(cookie_text, new_password, uid=0):
@@ -482,7 +516,7 @@ def change_password_with_cookies(cookie_text, new_password, uid=0):
                 except Exception as exc:
                     print(f"[cookies] skip {cookie['name']}: {exc}")
 
-        _goto(driver, LOGIN_URL, ready=10)
+        _goto(driver, LOGIN_URL, tries=1, ready=10)
         time.sleep(2)
 
         info = {"email": email, "cid": cid}
@@ -494,19 +528,27 @@ def change_password_with_cookies(cookie_text, new_password, uid=0):
             # /proofs/manage mints the account.live.com proof session; going
             # straight to /password/Change without it lands on a proof page
             # with no password fields at all
-            _goto(driver, PROOFS_URL, ready=15)
+            _goto(driver, PROOFS_URL, tries=1, ready=12)
             _settle(driver, email, timeout=10)
             if _is_fido(driver):
                 saw_fido = True
                 _escape_fido(driver)
 
-            _goto(driver, CHANGE_URL, ready=20)
-            if _is_net_error(driver):
+            loaded = _goto(driver, CHANGE_URL, tries=2, ready=20)
+            if not loaded or _is_net_error(driver):
                 saw_net = True
+                # nothing renders on a dead page, retry straight away
+                loaded = _goto(driver, CHANGE_URL, tries=1, ready=20)
+                if _is_net_error(driver):
+                    print("[cookies] change page unreachable this attempt")
+                    _diag(driver, uid)
+                    continue
 
             state = _settle(driver, email)
             if state == "fido":
                 saw_fido = True
+            if state == "net":
+                saw_net = True
             fields = _wait_fields(driver, 8)
             print(f"[cookies] attempt {attempt + 1}/3 state={state} fields={len(fields)}")
             if fields or state == "done":
@@ -524,26 +566,21 @@ def change_password_with_cookies(cookie_text, new_password, uid=0):
                     break
 
             _diag(driver, uid)
-            _goto(driver, PROFILE_URL, ready=15)
-            _settle(driver, email, timeout=10)
-            info.update(_profile(driver))
+            _scrape_profile(driver, info)
             if info.get("name"):
                 print(f"[cookies] session alive ({info['name']}), retrying")
-            time.sleep(3)
+            time.sleep(2)
 
         if not fields:
             shot = _diag(driver, uid)
-            if not info.get("name"):
-                _goto(driver, PROFILE_URL, ready=15)
-                _settle(driver, email, timeout=10)
-                info.update(_profile(driver))
+            _scrape_profile(driver, info)
             if info.get("name"):
                 # session is provably alive, we just never got the form
                 return {"error": "form_not_found", "screenshot": shot, **info}
-            if saw_fido or _is_fido(driver):
-                return {"error": "fido_bridge", "screenshot": shot, **info}
             if saw_net or _is_net_error(driver):
                 return {"error": "network", "screenshot": shot, **info}
+            if saw_fido or _is_fido(driver):
+                return {"error": "fido_bridge", "screenshot": shot, **info}
             return {"error": "session_invalid", "screenshot": shot, **info}
 
         # a single box on the change page is the current-password prompt;
