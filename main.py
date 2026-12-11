@@ -1106,13 +1106,14 @@ async def process_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cancel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     task = running_tasks.get(uid)
-    if not task:
+    if not task and uid not in store.sessions:
         await update.effective_message.reply_text("Nothing running.")
         return
-    task.cancel()
-    running_tasks.pop(uid, None)
+    if task:
+        task.cancel()
+        running_tasks.pop(uid, None)
     await _cleanup(uid)
-    await update.effective_message.reply_text("🛑 Job cancelled.", parse_mode="HTML")
+    await update.effective_message.reply_text("🛑 Job cancelled.")
 
 
 async def xbox_check(update, context, email, password):
