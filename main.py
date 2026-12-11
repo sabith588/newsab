@@ -702,7 +702,16 @@ def _save_captcha(image, uid) -> str:
         f.write(data)
     return path
 
-
+def wait_for_answer(timeout=DEFAULT_TIMEOUT, poll=3):
+    """Block a worker thread until any answer lands or the window closes."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for entry in _read().values():
+            if entry.get("answered_at"):
+                return entry
+        time.sleep(poll)
+    raise TimeoutError(f"no captcha answer within {timeout}s")
+  
 async def _cleanup(uid):
     session = store.sessions.pop(uid, None)
     _drop_executor(uid)
