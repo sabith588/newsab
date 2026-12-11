@@ -47,28 +47,52 @@ jobs:
           sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
           sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
 
+      # scripts/ is missing from the repo, so chrome + chromedriver are
+      # installed and pinned here instead of in setup-chrome.sh
+      - name: Install matching Chrome and chromedriver
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y wget unzip
+          wget -q -O /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          sudo apt-get install -y /tmp/chrome.deb
+          VER=$(google-chrome --version | grep -oP '\d+\.\d+\.\d+\.\d+')
+          echo "Chrome $VER"
+          wget -q -O /tmp/driver.zip "https://storage.googleapis.com/chrome-for-testing-public/${VER}/linux64/chromedriver-linux64.zip"
+          unzip -o -q /tmp/driver.zip -d /tmp/driver
+          sudo install -m755 /tmp/driver/chromedriver-linux64/chromedriver /usr/bin/chromedriver
+          /usr/bin/chromedriver --version
+
       - name: Egress check
         run: |
           for host in account.live.com login.microsoft.com login.live.com; do
             echo "$host -> $(curl -4 -sS -o /dev/null -w '%{http_code} %{time_total}s' --max-time 10 "https://$host" 2>&1 | tr '\n' ' ')"
           done
-          echo "--- optional info hosts (failure here is fine) ---"
-          for url in https://account.live.com/summarypage.aspx https://account.microsoft.com; do
-            echo "$url -> $(curl -4 -sS -o /dev/null -w '%{http_code} %{time_total}s' --max-time 10 "$url" 2>&1 | tr '\n' ' ')"
-          done
 
-      - name: Match chromedriver to Chrome
-        run: bash scripts/setup-chrome.sh
-
-      - name: Apply fixes
-        run: bash scripts/apply-fixes.sh
-
+      # boot.sh replacement: restore persisted state from the data branch
       - name: Restore state
-        run: bash scripts/boot.sh
+        run: |
+          set -euo pipefail
+          mkdir -p "$DATA_DIR"
+          git fetch origin data 2>/dev/null || true
+          if git rev-parse --verify origin/data >/dev/null 2>&1; then
+            git checkout origin/data -- authorized_users.json bot_stats.json redeem_codes.json data/ 2>/dev/null || true
+          fi
+          ls -la "$DATA_DIR" || true
 
+      # run.sh replacement
       - name: Run bot
-        run: bash scripts/run.sh
+        run: python entrypoint_picker.py
 
+      # save.sh replacement, always runs
       - name: Save state
         if: always()
-        run: bash scripts/save.sh
+        run: |
+          set -euo pipefail
+          mkdir -p "$DATA_DIR"
+          git config user.name  "bot"
+          git config user.email "bot@users.noreply.github.com"
+          git checkout -B data 2>/dev/null || git checkout -b data
+          git add -f authorized_users.json bot_stats.json redeem_codes.json data/ 2>/dev/null || true
+          git commit -m "state $(date -u +%FT%TZ)" || echo "no changes"
+          git push -f origin data
