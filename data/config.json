@@ -12,5 +12,6 @@
   "max_captcha_attempts": 3,
   "captcha_timeout": 240,
   "step_timeout": 420,
-  "job_timeout": 1800
+  "job_timeout": 1800,
+  "captcha_verify_timeout": 720
 }
