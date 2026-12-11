@@ -5,10 +5,12 @@ blocked in a browser call. A file is the handoff, not a flag: it survives a
 restart and the sweeper can expire it.
 
 Two access styles, deliberately:
-  * pending_for / submit_answer  — uid-scoped, for the cookie flow, where any
-    user may answer while others also have jobs open.
-  * wait_for_answer              — global, for the ACSR flow, which parks one
-    worker thread waiting on one user.
+  * pending_for / pending_all / submit_answer — uid-scoped, for the cookie and
+    ACSR flows, where several users may have jobs open at once.
+  * wait_for_answer                            — global, for legacy callers that
+    park one worker thread waiting on one user.
+
+Every miss is logged. Silence is the worst failure mode this module can have.
 """
 
 import json
@@ -28,7 +30,10 @@ def _read():
     try:
         with open(_path(), "r", encoding="utf-8") as fh:
             data = json.load(fh)
-    except (OSError, json.JSONDecodeError):
+    except FileNotFoundError:
+        return {}
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"[captcha][warn] unreadable pending file {_path()}: {exc}")
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -38,16 +43,25 @@ def _write(data):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh)
+        json.dump(data, fh, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
     os.replace(tmp, path)
 
 
 def pending_for(uid):
     """The open request for this uid, or None if absent/answered/expired."""
-    entry = _read().get(str(uid))
-    if not entry or entry.get("answered_at"):
+    data = _read()
+    entry = data.get(str(uid))
+    if not entry:
+        print(f"[captcha] miss uid={uid} (no slot; have={list(data)})")
         return None
-    if time.time() > float(entry.get("deadline", 0)):
+    if entry.get("answered_at"):
+        print(f"[captcha] miss uid={uid} (already answered)")
+        return None
+    left = float(entry.get("deadline", 0)) - time.time()
+    if left <= 0:
+        print(f"[captcha] miss uid={uid} (expired {-left:.0f}s ago)")
         return None
     return entry
 
@@ -74,11 +88,15 @@ def open_request(uid, chat_id=None, timeout=DEFAULT_TIMEOUT):
         "answered_at": None,
     }
     _write(data)
-    print(f"[captcha] awaiting answer for {uid} ({timeout}s)")
+    print(f"[captcha] opened uid={uid} chat={chat_id} ({timeout}s) -> {_path()}")
 
 
-def submit_answer(uid, text):
+def submit_answer(uid, text, chat_id=None):
     """Claim the pending request for uid. Returns a dict or None.
+
+    chat_id is accepted but not enforced: the photo may be delivered to a
+    captcha channel while the reply is typed anywhere, and a uid match alone
+    is unambiguous because one user has one job at a time.
 
     Claiming removes the entry, so a stray second message cannot re-trigger the
     flow. A rejected answer re-opens via open_request, which is a new claim.
@@ -88,19 +106,17 @@ def submit_answer(uid, text):
         return None
     answer = (text or "").strip()
     if not answer:
+        print(f"[captcha] miss uid={uid} (empty answer)")
         return None
     data = _read()
     data.pop(str(uid), None)
     _write(data)
-    print(f"[captcha] answer claimed for {uid}")
+    print(f"[captcha] claimed uid={uid} answer={answer!r} (from chat={chat_id}, opened in chat={entry.get('chat_id')})")
     return {"uid": int(uid), "answer": answer, "chat_id": entry.get("chat_id")}
 
 
 def wait_for_answer(timeout=DEFAULT_TIMEOUT, poll=3):
-    """Block until any answer lands or the window closes loose.
-
-    For the ACSR flow only. Returns the claimed entry dict.
-    """
+    """Block until any answer lands or the window closes loose. Legacy/ACSR."""
     deadline = time.time() + timeout
     while time.time() < deadline:
         data = _read()
@@ -117,10 +133,12 @@ def clear(uid):
     data = _read()
     if data.pop(str(uid), None) is not None:
         _write(data)
+        print(f"[captcha] cleared uid={uid}")
 
 
 def clear_all():
     try:
         os.remove(_path())
+        print("[captcha] cleared all")
     except OSError:
         pass
