@@ -804,10 +804,6 @@ async def _send_captcha(app, uid, attempt):
         target = int(target)
     except (TypeError, ValueError):
         target = session["chat_id"]
-    # open the request BEFORE the photo leaves, so an answer arriving the
-    # instant it lands always finds a pending slot
-    captcha_open(uid, chat_id=session["chat_id"],
-                 timeout=float(store.config.get("captcha_timeout", 240)))
     link = session.get("captcha_link")
     if link:
         try:
@@ -828,7 +824,9 @@ async def _send_captcha(app, uid, attempt):
             ),
             parse_mode="HTML",
         )
-
+    # open AFTER the photo actually landed, keyed to the chat that received it
+    captcha_open(uid, chat_id=target,
+                 timeout=float(store.config.get("captcha_timeout", 240)))
 
 async def continue_after_captcha(uid, text, app):
     session = store.sessions.get(uid)
@@ -1451,8 +1449,9 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # a pending CAPTCHA always wins: the answer is a bare string that would
     # otherwise be swallowed by PENDING
-    if captcha_pending_for(uid):
-        claim = captcha_answer(uid, msg.text.strip())
+    pending = captcha_pending_for(uid)
+    if pending:
+        claim = captcha_answer(uid, msg.text.strip(), chat_id=update.effective_chat.id)
         if claim:
             target_uid = claim.get("uid") or uid
             session = store.sessions.get(target_uid)
@@ -1461,6 +1460,12 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("✅ Answer received — verifying.", parse_mode="HTML")
             await continue_after_captcha(target_uid, claim["answer"], context.application)
             return
+        # slot existed but the claim failed — say so instead of falling through
+        await msg.reply_text(
+            "⚠️ <b>CAPTCHA slot expired or unreadable</b>\n\n<code>/cancel</code> and start again.",
+            parse_mode="HTML",
+        )
+        return
 
     action = PENDING.pop(uid, None)
 
@@ -1519,14 +1524,12 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # no bridge slot (e.g. answer after the bot restarted): fall back to the
-    # legacy session scan so a late reply still lands somewhere
+    # session scan so a late reply still lands
     for job_uid, session in list(store.sessions.items()):
         if not session.get("waiting_for_captcha"):
             continue
-        channel = store.config.get("captcha_channel_id")
-        if channel and str(channel) != str(msg.chat_id):
-            continue
         session["waiting_for_captcha"] = False
+        print(f"[captcha] legacy fallback: uid={job_uid} via session scan, text={msg.text[:20]!r}")
         await continue_after_captcha(job_uid, msg.text.strip(), context.application)
         return
 
