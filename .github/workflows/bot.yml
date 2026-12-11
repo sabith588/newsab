@@ -47,44 +47,48 @@ jobs:
           sudo sysctl -w net.ipv6.conf.all.disable_ipv6=1 || true
           sudo sysctl -w net.ipv6.conf.default.disable_ipv6=1 || true
 
-      # scripts/ is missing from the repo, so chrome + chromedriver are
-      # installed and pinned here instead of in setup-chrome.sh
+      # scripts/ is not in the repo, so chrome + chromedriver are installed
+      # and pinned here. CfT only publishes milestone builds, so the driver
+      # version is resolved from the installed major, never the full build.
       - name: Install matching Chrome and chromedriver
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y wget unzip
+          sudo apt-get install -y wget unzip curl jq
           wget -q -O /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-          sudo apt-get install -y /tmp/chrome.deb
-          VER=$(google-chrome --version | grep -oP '\d+\.\d+\.\d+\.\d+')
-          echo "Chrome $VER"
-          wget -q -O /tmp/driver.zip "https://storage.googleapis.com/chrome-for-testing-public/${VER}/linux64/chromedriver-linux64.zip"
+          sudo apt-get install -y --allow-downgrades /tmp/chrome.deb
+          MAJOR=$(google-chrome --version | grep -oP '\d+' | head -1)
+          echo "Chrome major: $MAJOR"
+          # CfT publishes milestones only; ask which full build backs this major
+          DRIVER_VER=$(curl -fsSL "https://googlechromelabs.github.io/chrome-for-testing/LATEST_RELEASE_${MAJOR}")
+          echo "chrome-for-testing version: $DRIVER_VER"
+          curl -fsSL -o /tmp/driver.zip \
+            "https://storage.googleapis.com/chrome-for-testing-public/${DRIVER_VER}/linux64/chromedriver-linux64.zip"
+          test -s /tmp/driver.zip
           unzip -o -q /tmp/driver.zip -d /tmp/driver
           sudo install -m755 /tmp/driver/chromedriver-linux64/chromedriver /usr/bin/chromedriver
           /usr/bin/chromedriver --version
 
       - name: Egress check
         run: |
-          for host in account.live.com login.microsoft.com login.live.com; do
+          for host in account.live.com login.microsoft.com login.live.com storage.googleapis.com; do
             echo "$host -> $(curl -4 -sS -o /dev/null -w '%{http_code} %{time_total}s' --max-time 10 "https://$host" 2>&1 | tr '\n' ' ')"
           done
 
-      # boot.sh replacement: restore persisted state from the data branch
       - name: Restore state
         run: |
           set -euo pipefail
           mkdir -p "$DATA_DIR"
           git fetch origin data 2>/dev/null || true
           if git rev-parse --verify origin/data >/dev/null 2>&1; then
-            git checkout origin/data -- authorized_users.json bot_stats.json redeem_codes.json data/ 2>/dev/null || true
+            git checkout -B data origin/data
+            git checkout origin/data -- data/ 2>/dev/null || true
           fi
           ls -la "$DATA_DIR" || true
 
-      # run.sh replacement
       - name: Run bot
         run: python entrypoint_picker.py
 
-      # save.sh replacement, always runs
       - name: Save state
         if: always()
         run: |
@@ -92,7 +96,12 @@ jobs:
           mkdir -p "$DATA_DIR"
           git config user.name  "bot"
           git config user.email "bot@users.noreply.github.com"
-          git checkout -B data 2>/dev/null || git checkout -b data
-          git add -f authorized_users.json bot_stats.json redeem_codes.json data/ 2>/dev/null || true
+          git fetch origin data 2>/dev/null || true
+          if git rev-parse --verify origin/data >/dev/null 2>&1; then
+            git checkout -B data origin/data
+          else
+            git checkout -B data
+          fi
+          git add -f data/ 2>/dev/null || true
           git commit -m "state $(date -u +%FT%TZ)" || echo "no changes"
           git push -f origin data
