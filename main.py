@@ -1,13 +1,14 @@
 """
-FlashRTX PassChanger — v8 (Render/Actions-ready)
+FlashRTX PassChanger — v9 (Render/Actions-ready)
 - No OTP. Redeem = instant authorization, valid until expiry, auto-revoked after.
 - Dev/Owner credits: @Sabitheeyyy
 - HTML rendering, per-stage timeouts, job watchdog, /cancel, Selenium shim, PORT keepalive.
 - Baked Chrome + chromedriver, offline Selenium Manager, per-job single-thread executor,
   /drivercheck probe, persistent DATA_DIR, preflight binary checks.
 - Cookie import: change a password from an exported session jar (text or .txt upload).
-- v8: file-backed CAPTCHA handoff, session survives the answer hop (_cleanup keep=True
-  no longer pops), real error detail, guarded keep sites, loud missing-session path.
+- v9: CAPTCHA handoff survives the answer hop (_cleanup keep=True no longer pops),
+  post-CAPTCHA mail wait gets its own 720s budget, parked jobs exempt from the watchdog,
+  stale-element and dead-session errors named in the failure text.
 """
 
 import os
@@ -206,8 +207,9 @@ CONFIG_DEFAULTS = {
     "expiry_warning_hours": 24,
     "max_captcha_attempts": 3,
     "captcha_timeout": 240,
+    "captcha_verify_timeout": 720,
     "step_timeout": 420,
-    "job_timeout": 1800,
+    "job_timeout": 2700,
 }
 
 # ---------------------------------------------------------------- helpers
@@ -669,9 +671,17 @@ def friendly_error(exc) -> str:
             "if it repeats, run <code>/drivercheck</code> and check the logs."
         )
     if "stale element" in low:
-        return "❌ <b>Page moved under the driver</b>\n\nStale element — the CAPTCHA form re-rendered. Retry."
+        return (
+            "❌ <b>Page moved under the driver</b>\n\n"
+            "Stale element — the form re-rendered after the CAPTCHA and the cached handle died. "
+            "Retry the account."
+        )
     if "invalid session id" in low or "session deleted" in low:
-        return "❌ <b>Browser session died</b>\n\nChrome dropped its session. Retry; if it repeats run <code>/drivercheck</code>."
+        return (
+            "❌ <b>Browser session died</b>\n\n"
+            "Chrome dropped the session. Retry; if it repeats every time, run <code>/drivercheck</code> — "
+            "this is usually Chrome/driver version skew."
+        )
     if isinstance(exc, WebDriverException):
         return f"❌ <b>Browser error</b>\n\n{h(msg.splitlines()[0][:300])}"
     return f"❌ <b>Unexpected error</b>\n\n{h(msg[:300])}"
@@ -708,15 +718,14 @@ def _save_captcha(image, uid) -> str:
 
 
 def _release(uid):
-    """Free everything a dead job holds. Never touches the store session entry
-    on the keep path — that is _cleanup's job."""
+    """Free everything a dead job holds, without touching a live session."""
     _drop_executor(uid)
     running_tasks.pop(uid, None)
 
 
 async def _cleanup(uid, keep=False):
     """Tear a job down. keep=True leaves the browser, executor, session and
-    CAPTCHA slot intact because the user still owes an answer."""
+    CAPTCHA slot intact because the user still owes an answer or mail."""
     session = store.sessions.get(uid)
     if keep and session is not None:
         print(f"[cleanup] uid={uid} kept alive (awaiting captcha)")
@@ -875,10 +884,13 @@ async def continue_after_captcha(uid, text, app):
     try:
         link = await run_step(
             uid, continue_acsr_flow, session["driver"], session["account_info"], session["token"], text,
-            label="captcha",
+            label="captcha", timeout=store.config.get("captcha_verify_timeout", 720),
         )
     except asyncio.TimeoutError:
-        await _fail(uid, chat_id, app, "⏱ <b>CAPTCHA submission timed out.</b>")
+        await _fail(uid, chat_id, app,
+                    "⏱ <b>Stalled after the CAPTCHA</b>\n\nEither the answer was rejected or Microsoft's "
+                    "mail never arrived. Their OTP can lag several minutes — check the temp mailbox in the "
+                    "logs, then retry the account.")
         return
 
     if link == "CAPTCHA_RETRY_NEEDED":
@@ -938,7 +950,7 @@ async def continue_after_captcha(uid, text, app):
 
 
 async def job_wrapper(uid, email, password, newpass, chat_id, app):
-    cap = float(store.config.get("job_timeout", 1800))
+    cap = float(store.config.get("job_timeout", 2700))
     try:
         await asyncio.wait_for(
             process_account_full(email, password, uid, chat_id, newpass, app), cap
@@ -952,9 +964,10 @@ async def job_wrapper(uid, email, password, newpass, chat_id, app):
         traceback.print_exc()
         await _fail(uid, chat_id, app, friendly_error(exc))
     finally:
-        # a job parked on a CAPTCHA stays registered; the answer hop unregisters it
+        # a job parked on a CAPTCHA or its mail stays registered; the answer
+        # hop and the reset step unregister it
         if uid in store.sessions:
-            print(f"[job] uid={uid} parked on captcha")
+            print(f"[job] uid={uid} parked (captcha or mail)")
         else:
             running_tasks.pop(uid, None)
             print(f"[job] uid={uid} unregistered")
