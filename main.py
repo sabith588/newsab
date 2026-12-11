@@ -170,7 +170,7 @@ from automation.acsr import submit_acsr_form
 from automation.acsr_continue import continue_acsr_flow
 from automation.reset_password import perform_password_reset
 from automation.captcha import download_captcha
-from automation.cookies import change_password_with_cookies
+from automation.cookies import change_password_with_cookies, submit_captcha_answer
 from automation.captcha_bridge import (
     open_request as captcha_open,
     submit_answer as captcha_answer,
@@ -702,16 +702,7 @@ def _save_captcha(image, uid) -> str:
         f.write(data)
     return path
 
-def wait_for_answer(timeout=DEFAULT_TIMEOUT, poll=3):
-    """Block a worker thread until any answer lands or the window closes."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        for entry in _read().values():
-            if entry.get("answered_at"):
-                return entry
-        time.sleep(poll)
-    raise TimeoutError(f"no captcha answer within {timeout}s")
-  
+
 async def _cleanup(uid):
     session = store.sessions.pop(uid, None)
     _drop_executor(uid)
@@ -813,11 +804,20 @@ async def _send_captcha(app, uid, attempt):
         target = int(target)
     except (TypeError, ValueError):
         target = session["chat_id"]
-    # open the request BEFORE the photo leaves, so an answer landing the
-    # instant it arrives always finds a pending slot
+    # open the request BEFORE the photo leaves, so an answer arriving the
+    # instant it lands always finds a pending slot
     captcha_open(uid, chat_id=session["chat_id"],
                  timeout=float(store.config.get("captcha_timeout", 240)))
-    await _report_link(app, session.get("captcha_link"), session["chat_id"])
+    link = session.get("captcha_link")
+    if link:
+        try:
+            await app.bot.send_message(
+                chat_id=session["chat_id"],
+                text=f"🔗 <b>Page:</b> {h(link)}",
+                parse_mode="HTML",
+            )
+        except TelegramError:
+            pass
     with open(session["captcha_file"], "rb") as photo:
         await app.bot.send_photo(
             chat_id=target,
@@ -828,20 +828,6 @@ async def _send_captcha(app, uid, attempt):
             ),
             parse_mode="HTML",
         )
-
-
-async def _report_link(app, link, chat_id):
-    """Replace the driver-backed automation on the cookie flow with a link."""
-    if not link:
-        return
-    try:
-        await app.bot.send_message(
-            chat_id=chat_id,
-            text=f"🔗 <b>Change page:</b> {h(link)}\n\nThe browser is paused on it.",
-            parse_mode="HTML",
-        )
-    except TelegramError:
-        pass
 
 
 async def continue_after_captcha(uid, text, app):
@@ -1159,7 +1145,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(
             f"🖼️ <b>Job running</b> ({int(running)}s)\n\n📧 {c(session.get('email'))}\n"
             f"Attempts: {session.get('captcha_attempts', 0)}/{store.config.get('max_captcha_attempts', 3)}"
-            f"{left}\n\n<c> /cancel</c> to abort.".replace("<c>", "<code>"),
+            f"{left}\n\n<code>/cancel</code> to abort.",
             parse_mode="HTML",
         )
         return
@@ -1649,8 +1635,7 @@ async def cookie_flow(uid, chat_id, app, cookie_text, newpass):
         except (TelegramError, OSError):
             pass
     if result.get("driver"):
-        keep = result["driver"]
-        store.sessions.setdefault(uid, {})["driver"] = keep
+        store.sessions.setdefault(uid, {})["driver"] = result["driver"]
     await _cleanup(uid)
 
 
@@ -1668,13 +1653,18 @@ async def continue_cookie_captcha(uid, text, app):
     await app.bot.send_message(chat_id=chat_id, text="🚀 <b>Submitting CAPTCHA</b>", parse_mode="HTML")
 
     def _submit():
-        from automation.cookies import submit_captcha_answer
         return submit_captcha_answer(driver, text, session.get("desired_password"))
 
     try:
         result = await run_step(uid, _submit, label="cookie-captcha")
     except asyncio.TimeoutError:
         await _fail(uid, chat_id, app, "⏱ <b>CAPTCHA submission timed out.</b>")
+        return
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        traceback.print_exc()
+        await _fail(uid, chat_id, app, friendly_error(exc))
         return
 
     if result.get("retry"):
@@ -1700,6 +1690,7 @@ async def continue_cookie_captcha(uid, text, app):
             "rejected": "New password was rejected by the form.",
             "unverified": "Submitted, but no confirmation appeared.",
             "current_password_required": "Microsoft wants the current password on this session.",
+            "form_not_found": "The CAPTCHA input could not be found on the page.",
         }
         await _fail(uid, chat_id, app,
                     f"❌ <b>Cookie flow failed</b>\n\n{reasons.get(result.get('error'), result.get('error') or 'unknown')}"
