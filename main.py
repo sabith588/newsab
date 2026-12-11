@@ -839,6 +839,7 @@ async def _send_captcha(app, uid, attempt):
 async def continue_after_captcha(uid, text, app):
     session = store.sessions.get(uid)
     if not session:
+        print(f"[captcha] no session for uid={uid} at continue")
         return
     chat_id = session["chat_id"]
 
@@ -876,6 +877,7 @@ async def continue_after_captcha(uid, text, app):
                 pass
         session["waiting_for_captcha"] = True
         await _send_captcha(app, uid, session["captcha_attempts"] + 1)
+        await _cleanup(uid, keep=True)
         return
 
     if not link or str(link).startswith("ERROR"):
@@ -926,9 +928,9 @@ async def job_wrapper(uid, email, password, newpass, chat_id, app):
         traceback.print_exc()
         await _fail(uid, chat_id, app, friendly_error(exc))
     finally:
-        if store.sessions.get(uid):
-            await _cleanup(uid)
-        running_tasks.pop(uid, None)
+        if uid not in store.sessions and uid in running_tasks:
+            running_tasks.pop(uid, None)
+            print(f"[job] uid={uid} unregistered")
 
 
 # ---------------------------------------------------------------- rendering
@@ -1601,7 +1603,11 @@ async def cookie_flow(uid, chat_id, app, cookie_text, newpass):
         return
 
     if result.get("stage") == "captcha" or result.get("captcha"):
+        session = store.sessions.get(uid)
+        if session is not None:
+            session["waiting_for_captcha"] = True
         await _send_captcha(app, uid, int(result.get("attempt", 1)))
+        await _cleanup(uid, keep=True)
         return
 
     reasons = {
@@ -1653,6 +1659,7 @@ async def cookie_flow(uid, chat_id, app, cookie_text, newpass):
 async def continue_cookie_captcha(uid, text, app):
     session = store.sessions.get(uid)
     if not session:
+        print(f"[captcha] no cookie session for uid={uid}")
         return
     chat_id = session["chat_id"]
     driver = session.get("driver")
@@ -1694,6 +1701,7 @@ async def continue_cookie_captcha(uid, text, app):
                     pass
         session["waiting_for_captcha"] = True
         await _send_captcha(app, uid, session["captcha_attempts"])
+        await _cleanup(uid, keep=True)
         return
 
     if not result.get("ok"):
@@ -1719,7 +1727,6 @@ async def continue_cookie_captcha(uid, text, app):
         parse_mode="HTML",
     )
     await _cleanup(uid)
-
 
 async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.effective_message.document
