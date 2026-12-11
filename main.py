@@ -703,10 +703,16 @@ def _save_captcha(image, uid) -> str:
     return path
 
 
-async def _cleanup(uid):
+async def _cleanup(uid, keep=False):
+    """Tear a job down. keep=True leaves the browser, executor and CAPTCHA
+    slot intact because the user still owes an answer."""
     session = store.sessions.pop(uid, None)
+    if keep:
+        print(f"[cleanup] uid={uid} kept alive (awaiting captcha)")
+        return
     _drop_executor(uid)
     captcha_clear(uid)
+    PENDING.pop(uid, None)
     if not session:
         return
     driver = session.get("driver")
@@ -722,6 +728,7 @@ async def _cleanup(uid):
             os.remove(path)
         except OSError:
             pass
+    print(f"[cleanup] uid={uid} released")
 
 
 async def _refund(uid):
