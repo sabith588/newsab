@@ -65,11 +65,7 @@ def open_request(uid, chat_id=None, timeout=DEFAULT_TIMEOUT):
 
 
 def submit_answer(uid, text):
-    """Claim the pending request for uid. Returns {'uid','answer'} or None.
-
-    Claiming clears the entry so a second stray message cannot re-trigger the
-    flow, but only once — a wrong answer is a retry, not a new claim.
-    """
+    """Claim the pending request for uid. Returns {'uid','answer'} or None."""
     entry = pending_for(uid)
     if entry is None:
         return None
