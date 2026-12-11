@@ -800,6 +800,7 @@ async def process_account_full(email, password, uid, chat_id, newpass, app):
         parse_mode="HTML",
     )
     await _send_captcha(app, uid, 1)
+    await _cleanup(uid, keep=True)
 
 
 async def _send_captcha(app, uid, attempt):
