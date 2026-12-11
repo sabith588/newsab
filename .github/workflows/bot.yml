@@ -87,7 +87,7 @@ jobs:
           ls -la "$DATA_DIR" || true
 
       - name: Run bot
-        run: python entrypoint_picker.py
+        run: python -u main.py
 
       - name: Save state
         if: always()
