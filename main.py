@@ -1,13 +1,13 @@
 """
-FlashRTX PassChanger — v7 (Render/Actions-ready)
+FlashRTX PassChanger — v8 (Render/Actions-ready)
 - No OTP. Redeem = instant authorization, valid until expiry, auto-revoked after.
 - Dev/Owner credits: @Sabitheeyyy
 - HTML rendering, per-stage timeouts, job watchdog, /cancel, Selenium shim, PORT keepalive.
 - Baked Chrome + chromedriver, offline Selenium Manager, per-job single-thread executor,
   /drivercheck probe, persistent DATA_DIR, preflight binary checks.
 - Cookie import: change a password from an exported session jar (text or .txt upload).
-- v7: file-backed CAPTCHA handoff (survives restart), live driver passthrough on the
-  cookie flow, real error detail in every failure message, no blocking of the event loop.
+- v8: file-backed CAPTCHA handoff, session survives the answer hop (_cleanup keep=True
+  no longer pops), real error detail, guarded keep sites, loud missing-session path.
 """
 
 import os
@@ -668,6 +668,10 @@ def friendly_error(exc) -> str:
             "Missing shared library or exhausted /dev/shm. Retry once; "
             "if it repeats, run <code>/drivercheck</code> and check the logs."
         )
+    if "stale element" in low:
+        return "❌ <b>Page moved under the driver</b>\n\nStale element — the CAPTCHA form re-rendered. Retry."
+    if "invalid session id" in low or "session deleted" in low:
+        return "❌ <b>Browser session died</b>\n\nChrome dropped its session. Retry; if it repeats run <code>/drivercheck</code>."
     if isinstance(exc, WebDriverException):
         return f"❌ <b>Browser error</b>\n\n{h(msg.splitlines()[0][:300])}"
     return f"❌ <b>Unexpected error</b>\n\n{h(msg[:300])}"
@@ -703,13 +707,21 @@ def _save_captcha(image, uid) -> str:
     return path
 
 
+def _release(uid):
+    """Free everything a dead job holds. Never touches the store session entry
+    on the keep path — that is _cleanup's job."""
+    _drop_executor(uid)
+    running_tasks.pop(uid, None)
+
+
 async def _cleanup(uid, keep=False):
-    """Tear a job down. keep=True leaves the browser, executor and CAPTCHA
-    slot intact because the user still owes an answer."""
-    session = store.sessions.pop(uid, None)
-    if keep:
+    """Tear a job down. keep=True leaves the browser, executor, session and
+    CAPTCHA slot intact because the user still owes an answer."""
+    session = store.sessions.get(uid)
+    if keep and session is not None:
         print(f"[cleanup] uid={uid} kept alive (awaiting captcha)")
         return
+    store.sessions.pop(uid, None)
     _drop_executor(uid)
     captcha_clear(uid)
     PENDING.pop(uid, None)
@@ -806,18 +818,18 @@ async def process_account_full(email, password, uid, chat_id, newpass, app):
 async def _send_captcha(app, uid, attempt):
     session = store.sessions.get(uid)
     if not session:
+        print(f"[captcha] cannot send, no session for uid={uid}")
         return
     target = store.config.get("captcha_channel_id") or session["chat_id"]
     try:
         target = int(target)
     except (TypeError, ValueError):
         target = session["chat_id"]
-    link = session.get("captcha_link")
-    if link:
+    if session.get("captcha_link"):
         try:
             await app.bot.send_message(
                 chat_id=session["chat_id"],
-                text=f"🔗 <b>Page:</b> {h(link)}",
+                text=f"🔗 <b>Page:</b> {h(session['captcha_link'])}",
                 parse_mode="HTML",
             )
         except TelegramError:
@@ -836,11 +848,23 @@ async def _send_captcha(app, uid, attempt):
     captcha_open(uid, chat_id=target,
                  timeout=float(store.config.get("captcha_timeout", 240)))
 
+
 async def continue_after_captcha(uid, text, app):
     session = store.sessions.get(uid)
     if not session:
-        print(f"[captcha] no session for uid={uid} at continue")
+        print(f"[captcha][error] uid={uid} claimed {text!r} but no session — dropping")
+        captcha_clear(uid)
+        _release(uid)
+        try:
+            await app.bot.send_message(
+                chat_id=int(store.config.get("captcha_channel_id") or uid),
+                text="❌ <b>Lost job state</b>\n\nCAPTCHA answered but the session is gone. Start the account again.",
+                parse_mode="HTML",
+            )
+        except (TelegramError, ValueError):
+            pass
         return
+
     chat_id = session["chat_id"]
 
     if session.get("kind") == "cookie":
@@ -928,7 +952,10 @@ async def job_wrapper(uid, email, password, newpass, chat_id, app):
         traceback.print_exc()
         await _fail(uid, chat_id, app, friendly_error(exc))
     finally:
-        if uid not in store.sessions and uid in running_tasks:
+        # a job parked on a CAPTCHA stays registered; the answer hop unregisters it
+        if uid in store.sessions:
+            print(f"[job] uid={uid} parked on captcha")
+        else:
             running_tasks.pop(uid, None)
             print(f"[job] uid={uid} unregistered")
 
@@ -1471,7 +1498,6 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("✅ Answer received — verifying.", parse_mode="HTML")
             await continue_after_captcha(target_uid, claim["answer"], context.application)
             return
-        # slot existed but the claim failed — say so instead of falling through
         await msg.reply_text(
             "⚠️ <b>CAPTCHA slot expired or unreadable</b>\n\n<code>/cancel</code> and start again.",
             parse_mode="HTML",
@@ -1535,7 +1561,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # no bridge slot (e.g. answer after the bot restarted): fall back to the
-    # session scan so a late reply still lands
+    # session scan so a late reply still lands somewhere
     for job_uid, session in list(store.sessions.items()):
         if not session.get("waiting_for_captcha"):
             continue
@@ -1586,7 +1612,6 @@ async def cookie_flow(uid, chat_id, app, cookie_text, newpass):
             session["captcha_attempts"] = int(result.get("attempt", 1))
             session["captcha_link"] = result.get("link")
             session["desired_password"] = newpass
-            session["waiting_for_captcha"] = True
 
     if result.get("ok"):
         store.record(uid, True)
@@ -1652,8 +1677,6 @@ async def cookie_flow(uid, chat_id, app, cookie_text, newpass):
                 await app.bot.send_photo(chat_id=chat_id, photo=photo, caption=err or "state")
         except (TelegramError, OSError):
             pass
-    if result.get("driver"):
-        store.sessions.setdefault(uid, {})["driver"] = result["driver"]
     await _cleanup(uid)
 
 
@@ -1728,6 +1751,7 @@ async def continue_cookie_captcha(uid, text, app):
         parse_mode="HTML",
     )
     await _cleanup(uid)
+
 
 async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc = update.effective_message.document
