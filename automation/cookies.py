@@ -14,11 +14,10 @@ import pycountry
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.common.exceptions import (
-    InvalidCookieDomainException,
-    TimeoutException,
-    UnableToSetCookieException,
-    WebDriverException,
+    InvalidCookieDomainException, TimeoutException,
+    UnableToSetCookieException, WebDriverException,
 )
+import traceback
 
 from automation.driver import create_driver
 
@@ -227,8 +226,6 @@ def _is_fido(driver):
 
 
 def _is_net_error(driver):
-    """Must tolerate page_source throwing on an errored page, or every real
-    failure is reported as 'not a network error'."""
     try:
         source = driver.page_source.lower()
     except WebDriverException as exc:
@@ -237,7 +234,6 @@ def _is_net_error(driver):
     if not source.strip():
         return True
     return any(marker in source for marker in NET_ERROR_MARKERS)
-
 
 def _escape_fido(driver):
     if not _is_fido(driver):
