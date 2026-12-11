@@ -1,0 +1,16 @@
+{
+  "telegram_token": "8798939159:AAF8KQQLwxrHPo2dOVhpQaAKkuH0hfeur4E",
+  "webhook_url": null,
+  "bot_enabled": true,
+  "admin_ids": [
+    8222482959
+  ],
+  "captcha_channel_id": null,
+  "credits_enabled": false,
+  "credit_cost": 1,
+  "expiry_warning_hours": 24,
+  "max_captcha_attempts": 3,
+  "captcha_timeout": 240,
+  "step_timeout": 420,
+  "job_timeout": 1800
+}
